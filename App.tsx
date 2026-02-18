@@ -8,6 +8,7 @@ import notifee, { EventType } from '@notifee/react-native';
 import AppNavigator from './src/navigation/Appnavigator';
 import { SocketProvider } from './src/context/SocketContext';
 import { pushService } from './src/services/pushNotificationService';
+import { EncryptionProvider } from './src/context/EncryptionContext';
 
 const App = () => {
   const [initializing, setInitializing] = useState(true);
@@ -116,12 +117,14 @@ const App = () => {
 
   return (
     <SafeAreaProvider>
-      <SocketProvider>
-        <NavigationContainer>
-          <StatusBar barStyle="dark-content" backgroundColor="#ffffff" />
-          <AppNavigator />
-        </NavigationContainer>
-      </SocketProvider>
+      <EncryptionProvider>  {/* ADD THIS */}
+        <SocketProvider>
+          <NavigationContainer>
+            <StatusBar barStyle="dark-content" backgroundColor="#ffffff" />
+            <AppNavigator />
+          </NavigationContainer>
+        </SocketProvider>
+      </EncryptionProvider>  {/* ADD THIS */}
     </SafeAreaProvider>
   );
 };

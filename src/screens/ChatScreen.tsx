@@ -21,6 +21,9 @@ import {
   KeyboardAvoidingView,
 } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { SignalProtocol } from '../lib/encryption/SignalProtocol';
+import { useEncryption } from '../context/EncryptionContext';
+import { generateConversationId, sequenceManager } from '../lib/encryption/encryptionUtils';
 import SystemNavigationBar from 'react-native-system-navigation-bar';
 import { useRoute, useNavigation } from "@react-navigation/native";
 import { launchImageLibrary } from "react-native-image-picker";
@@ -107,9 +110,9 @@ const ChatScreen: React.FC = () => {
 
   useEffect(() => {
     if (initialSearch) {
-        setTimeout(() => {
-            setSearchModalVisible(true);
-        }, 500);
+      setTimeout(() => {
+        setSearchModalVisible(true);
+      }, 500);
     }
   }, [initialSearch]);
 
@@ -124,6 +127,7 @@ const ChatScreen: React.FC = () => {
   } | null>(null);
 
   const scaleAnim = useRef(new Animated.Value(1)).current;
+  const { isEncryptionReady } = useEncryption();
   const [isInputAtTop, setIsInputAtTop] = useState(false);
   const textInputRef = useRef<TextInput>(null);
 
@@ -482,13 +486,13 @@ const ChatScreen: React.FC = () => {
     };
   }, [chatPartnerId, userId]);
 
-    useEffect(() => {
+  useEffect(() => {
     const fetchPartnerProfile = async () => {
       if (!chatPartnerId) return;
-      
+
       try {
         const response = await api.get(`/api/users/${chatPartnerId}`);
-        
+
         if (response.data && response.data.profilePic) {
           const pic = response.data.profilePic.replace('http://localhost:3000', 'http://139.59.87.161:3000');
           setPartnerProfilePic(pic);
@@ -1029,27 +1033,24 @@ const ChatScreen: React.FC = () => {
   // Send message
   const sendAll = async () => {
     console.log("🚀 [SEND] Starting sendAll");
-    console.log("📊 [SEND] State check:", {
-      isBlocked,
-      messageText: message.trim(),
-      imagesCount: selectedImages.length,
-      docsCount: selectedDocuments.length,
-      sending,
-      userId,
-      chatPartnerId,
-      socketConnected: socket?.connected,
-    });
 
     if (isBlocked) {
       Alert.alert("Blocked", "You cannot send messages to this user");
       return;
     }
+
     if (!message.trim() && selectedImages.length === 0 && selectedDocuments.length === 0) {
       console.log("⚠️ [SEND] No content to send");
       return;
     }
+
     if (sending) {
       console.log("⚠️ [SEND] Already sending, skipping...");
+      return;
+    }
+
+    if (!userId || !chatPartnerId) {
+      Alert.alert("Error", "Invalid user data");
       return;
     }
 
@@ -1070,12 +1071,40 @@ const ChatScreen: React.FC = () => {
     setSelectedDocuments([]);
 
     try {
+      const conversationId = generateConversationId(userId, chatPartnerId);
+
       if (textToSend) {
         console.log("💬 [SEND] Sending text message:", textToSend);
 
         const form = new FormData();
-        form.append("text", textToSend);
 
+        // 🔐 TRY ENCRYPTION, FALL BACK TO PLAIN TEXT
+        let encryptedData: { ciphertext: string; messageType: string; senderDeviceId: number } | null = null;
+
+        if (isEncryptionReady) {
+          try {
+            console.log("🔐 [SEND] Attempting encryption...");
+            encryptedData = await SignalProtocol.encryptMessage(chatPartnerId, textToSend);
+            console.log("🔐 [SEND] Message encrypted successfully");
+          } catch (encryptError: any) {
+            console.log("⚠️ [SEND] Encryption failed, sending as plain text:", encryptError.message);
+            encryptedData = null;
+          }
+        }
+
+        if (encryptedData) {
+          // ✅ Send encrypted
+          form.append("ciphertext", encryptedData.ciphertext);
+          form.append("messageType", encryptedData.messageType);
+          form.append("senderDeviceId", encryptedData.senderDeviceId.toString());
+          form.append("conversationId", conversationId);
+          form.append("sequenceNumber", sequenceManager.getNext(conversationId).toString());
+        } else {
+          // ✅ Send plain text
+          form.append("text", textToSend);
+        }
+
+        // Attach image/doc if any
         if (imagesToSend.length > 0) {
           const first = imagesToSend[0];
           form.append("file", {
@@ -1102,26 +1131,29 @@ const ChatScreen: React.FC = () => {
         });
 
         console.log("✅ [SEND] API Response received:", res.data);
-
         const responseData = res.data.data || res.data;
 
-        console.log("🔍 [SEND] Response details:", {
-          _id: responseData._id,
-          text: responseData.text,
-          senderId: responseData.senderId,
-          receiverId: responseData.receiverId,
-          createdAt: responseData.createdAt,
-          fullResponse: JSON.stringify(res.data)
-        });
+        // Determine display text
+        let displayText = textToSend;
+        if (encryptedData) {
+          try {
+            displayText = await SignalProtocol.decryptMessage(
+              userId,
+              encryptedData.ciphertext,
+              encryptedData.messageType,
+              encryptedData.senderDeviceId
+            );
+          } catch {
+            displayText = textToSend;
+          }
+        }
 
-        const firstMsg = responseData as MessageType;
+        const firstMsg: MessageType = { ...responseData, text: displayText };
         const msgWithStatus: MessageType = { ...firstMsg, status: "sent" };
 
-        console.log("💾 [SEND] Adding message to UI:", msgWithStatus);
+        console.log("💾 [SEND] Adding message to UI");
 
-        // DIRECT UPDATE - Don't use pushMessage, update state directly
         setMessages((prev) => {
-          // Check if message already exists
           const exists = prev.some((m) => m._id === msgWithStatus._id);
           if (exists) {
             console.log("⚠️ [SEND] Message already exists, skipping");
@@ -1131,27 +1163,24 @@ const ChatScreen: React.FC = () => {
           return [...prev, msgWithStatus];
         });
 
-        // Add to sentMessageIds to prevent socket duplicate
-        if (msgWithStatus._id) {
-          sentMessageIds.current.add(msgWithStatus._id);
-        }
+        if (msgWithStatus._id) sentMessageIds.current.add(msgWithStatus._id);
 
-        // Scroll to bottom immediately
         setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
         setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 300);
 
-        console.log("📡 [SEND] Emitting to socket:", {
-          socketExists: !!socket,
-          socketConnected: socket?.connected,
-          messageId: msgWithStatus._id,
-        });
+        console.log("📡 [SEND] Emitting to socket");
 
         if (socket && socket.connected) {
-          socket.emit("sendMessage", msgWithStatus);
+          socket.emit("sendMessage", encryptedData
+            ? {
+                ...msgWithStatus,
+                text: undefined,
+                ciphertext: encryptedData.ciphertext,
+                messageType: encryptedData.messageType,
+              }
+            : msgWithStatus
+          );
           console.log("✅ [SEND] Socket emit successful");
-        } else {
-          console.error("❌ [SEND] Socket not connected! Message won't be delivered in real-time");
-          Alert.alert("Warning", "Connection issue detected. Message saved but may not deliver immediately.");
         }
       }
 
@@ -1170,35 +1199,22 @@ const ChatScreen: React.FC = () => {
 
           const r = await api.post(`/api/messages/send/${chatPartnerId}`, form, {
             headers: { "Content-Type": "multipart/form-data" },
-            timeout: 30000, // Add 30 second timeout
+            timeout: 30000,
           });
 
-          console.log(`✅ [SEND] Image ${i + 1} API response:`, r.data);
-
-          // FIXED: Backend returns { success, message, data } - extract the data
           const responseData = r.data.data || r.data;
+          const imgMsgWithStatus: MessageType = { ...responseData as MessageType, status: "sent" };
 
-          const imgMsg = responseData as MessageType;
-          const imgMsgWithStatus: MessageType = { ...imgMsg, status: "sent" };
-
-          // DIRECT UPDATE for images too
           setMessages((prev) => {
             const exists = prev.some((m) => m._id === imgMsgWithStatus._id);
             if (exists) return prev;
             return [...prev, imgMsgWithStatus];
           });
 
-          if (imgMsgWithStatus._id) {
-            sentMessageIds.current.add(imgMsgWithStatus._id);
-          }
-
+          if (imgMsgWithStatus._id) sentMessageIds.current.add(imgMsgWithStatus._id);
           setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
 
-          if (socket && socket.connected) {
-            socket.emit("sendMessage", imgMsgWithStatus);
-          }
-
-          console.log(`✅ [SEND] Image ${i + 1} uploaded successfully`);
+          if (socket && socket.connected) socket.emit("sendMessage", imgMsgWithStatus);
         } catch (e) {
           console.error(`❌ [SEND] Image ${i + 1} upload failed:`, e);
         }
@@ -1208,8 +1224,6 @@ const ChatScreen: React.FC = () => {
       const docStartIndex = textToSend && imagesToSend.length === 0 && docsToSend.length > 0 ? 1 : 0;
       for (let i = docStartIndex; i < docsToSend.length; i++) {
         try {
-          console.log(`📎 [SEND] Uploading document ${i + 1}/${docsToSend.length}`);
-
           const form = new FormData();
           form.append("file", {
             uri: docsToSend[i].uri,
@@ -1222,7 +1236,6 @@ const ChatScreen: React.FC = () => {
           });
 
           const responseData = r.data.data || r.data;
-
           const docMsg: MessageType = {
             ...responseData,
             document: responseData.image || responseData.document,
@@ -1239,17 +1252,10 @@ const ChatScreen: React.FC = () => {
             return [...prev, docMsgWithStatus];
           });
 
-          if (docMsgWithStatus._id) {
-            sentMessageIds.current.add(docMsgWithStatus._id);
-          }
-
+          if (docMsgWithStatus._id) sentMessageIds.current.add(docMsgWithStatus._id);
           setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
 
-          if (socket && socket.connected) {
-            socket.emit("sendMessage", docMsgWithStatus);
-          }
-
-          console.log(`✅ [SEND] Document ${i + 1} uploaded successfully`);
+          if (socket && socket.connected) socket.emit("sendMessage", docMsgWithStatus);
         } catch (e) {
           console.error(`❌ [SEND] Document ${i + 1} upload failed:`, e);
         }
@@ -1262,23 +1268,16 @@ const ChatScreen: React.FC = () => {
 
       setTimeout(() => flatListRef.current?.scrollToEnd({ animated: false }), 50);
       setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 200);
-      setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 400);
 
       console.log("🎉 [SEND] All messages sent successfully");
     } catch (err: any) {
-      console.error("❌ [SEND] Send failed with error:", {
-        message: err.message,
-        response: err.response?.data,
-        status: err.response?.status,
-        code: err.code,
-      });
-
+      console.error("❌ [SEND] Send failed with error:", err);
       if (err.response?.status === 404) {
         Alert.alert("Error", "User not found or chat not available");
-      } else if (err.code === 'ECONNABORTED' || err.message.includes('timeout')) {
-        Alert.alert("Timeout", "Server is taking too long to respond. Please check your connection.");
-      } else if (err.code === 'NETWORK_ERROR' || !err.response) {
-        Alert.alert("Network Error", "Cannot connect to server. Please check if backend is running.");
+      } else if (err.code === 'ECONNABORTED' || err.message?.includes('timeout')) {
+        Alert.alert("Timeout", "Server is taking too long. Please try again.");
+      } else if (!err.response) {
+        Alert.alert("Network Error", "Cannot connect to server.");
       } else {
         Alert.alert("Error", `Failed to send: ${err.message || 'Unknown error'}`);
       }
@@ -1287,7 +1286,7 @@ const ChatScreen: React.FC = () => {
       console.log("🏁 [SEND] sendAll completed");
     }
   };
-
+  
   function isSameDay(d1: Date, d2: Date) {
     return d1.getFullYear() === d2.getFullYear() &&
       d1.getMonth() === d2.getMonth() &&
@@ -1316,6 +1315,77 @@ const ChatScreen: React.FC = () => {
       return "";
     }
   }
+
+  useEffect(() => {
+    if (!socket) return;
+
+    // 🔐 ENCRYPTED MESSAGE HANDLER
+    const handleNewMessage = async (encryptedMessage: any) => {
+      try {
+        console.log("📨 [SOCKET] New encrypted message received:", encryptedMessage);
+
+        // Check if this is an encrypted message
+        if (encryptedMessage.ciphertext && encryptedMessage.messageType) {
+          console.log("🔓 [SOCKET] Decrypting message...");
+
+          // Decrypt the message
+          const decryptedText = await SignalProtocol.decryptMessage(
+            encryptedMessage.senderId || encryptedMessage.sender?._id,
+            encryptedMessage.ciphertext,
+            encryptedMessage.messageType,
+            encryptedMessage.senderDeviceId || 1
+          );
+
+          console.log("✅ [SOCKET] Message decrypted successfully");
+
+          // Create message object with decrypted text
+          const decryptedMessage: MessageType = {
+            ...encryptedMessage,
+            text: decryptedText, // Replace with decrypted text
+            ciphertext: undefined, // Remove encrypted data from UI
+            messageType: undefined,
+          };
+
+          // Add to messages if not already present
+          setMessages((prev) => {
+            const exists = prev.some((m) => m._id === decryptedMessage._id);
+            if (exists) {
+              console.log("⚠️ [SOCKET] Message already exists");
+              return prev;
+            }
+            console.log("✅ [SOCKET] Adding decrypted message to UI");
+            return [...prev, decryptedMessage];
+          });
+
+          // Scroll to bottom
+          setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
+        } else {
+          // Handle non-encrypted messages (images, documents, etc.)
+          console.log("📎 [SOCKET] Non-text message received");
+
+          setMessages((prev) => {
+            const exists = prev.some((m) => m._id === encryptedMessage._id);
+            if (exists) return prev;
+            return [...prev, encryptedMessage];
+          });
+
+          setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
+        }
+      } catch (error) {
+        console.error("❌ [SOCKET] Failed to decrypt incoming message:", error);
+        Alert.alert("Decryption Error", "Failed to decrypt message. It may be corrupted.");
+      }
+    };
+
+    // Register the listener
+    socket.on("newMessage", handleNewMessage);
+
+    // Cleanup on unmount
+    return () => {
+      socket.off("newMessage", handleNewMessage);
+    };
+  }, [socket]); // Dependencies: socket
+
 
   useEffect(() => {
     if (searchTimer.current) {
@@ -2465,7 +2535,7 @@ const styles = StyleSheet.create({
   backButtonText: { color: "#fff", fontSize: 18, fontWeight: "bold" },
   headerProfilePic: {
     marginLeft: 0,
-    marginRight: 12,  
+    marginRight: 12,
   },
   headerProfileImage: {
     width: 38,
