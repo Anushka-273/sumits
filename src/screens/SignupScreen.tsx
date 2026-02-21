@@ -53,12 +53,16 @@ const handleSignup = async () => {
       phone,
     });
 
-    Alert.alert("OTP Sent", "Please verify OTP to continue");
-
-    navigation.navigate("Otp", {
-      phone,
-      source: "signup",
-    });
+    Alert.alert(
+      "Account Created",
+      "Please login to continue",
+      [
+        {
+          text: "OK",
+          onPress: () => navigation.replace("Login"),
+        },
+      ]
+    );
 
   } catch (error: any) {
     Alert.alert(

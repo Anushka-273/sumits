@@ -42,10 +42,7 @@ const handleRequestOTP = async () => {
 
     await api.post("/api/auth/request-otp", { phone });
 
-    navigation.navigate("Otp", {
-      phone,
-      source: "login",
-    });
+    navigation.navigate("Otp", { phone });
 
   } catch (error: any) {
     if (error.response?.status === 404) {

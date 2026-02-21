@@ -23,7 +23,6 @@ const ProfileScreen = () => {
 
     const [profilePic, setProfilePic] = useState('');
     const [userName, setUserName] = useState('');
-    const [userEmail, setUserEmail] = useState('');
     const [loading, setLoading] = useState(false);
     const [fetchingProfile, setFetchingProfile] = useState(true);
 
@@ -48,7 +47,6 @@ const ProfileScreen = () => {
             if (response.data.success && response.data.user) {
                 const user = response.data.user;
                 setUserName(user.fullName || '');
-                setUserEmail(user.email || '');
 
                 // Fix localhost URL
                 const pic = user.profilePic || '';
@@ -223,16 +221,105 @@ const ProfileScreen = () => {
         );
     };
 
-    if (fetchingProfile) {
-        return (
-            <SafeAreaView style={styles.container}>
-                <View style={styles.loadingContainer}>
-                    <ActivityIndicator size="large" color={COLORS.primary} />
-                    <Text style={styles.loadingText}>Loading profile...</Text>
+return (
+  <SafeAreaView style={styles.container}>
+    <StatusBar barStyle="dark-content" backgroundColor="#fff" />
+
+    {fetchingProfile ? (
+      <View style={styles.loadingContainer}>
+        <ActivityIndicator size="large" color={COLORS.primary} />
+        <Text style={styles.loadingText}>Loading profile...</Text>
+      </View>
+    ) : (
+      <>
+        <View style={styles.header}>
+          <TouchableOpacity
+            style={styles.backButton}
+            onPress={() => navigation.goBack()}
+          >
+            <Text style={styles.backIcon}>←</Text>
+          </TouchableOpacity>
+          <Text style={styles.headerTitle}>Profile</Text>
+          <View style={styles.backButton} />
+        </View>
+
+        <View style={styles.content}>
+          <View style={styles.profileSection}>
+            <TouchableOpacity
+              style={styles.imageContainer}
+              onPress={showProfileOptions}
+              disabled={loading}
+            >
+              {loading ? (
+                <View style={styles.profileImageWrapper}>
+                  <ActivityIndicator size="large" color={COLORS.primary} />
                 </View>
-            </SafeAreaView>
-        );
-    }
+              ) : (
+                <>
+                  <Image
+                    source={{
+                      uri:
+                        profilePic ||
+                        "https://cdn-icons-png.flaticon.com/512/149/149071.png",
+                    }}
+                    style={styles.profileImage}
+                  />
+                  <View style={styles.editBadge}>
+                    <Text style={styles.editIcon}>📷</Text>
+                  </View>
+                </>
+              )}
+            </TouchableOpacity>
+
+            <Text style={styles.editHint}>Tap to change profile picture</Text>
+          </View>
+
+          <View style={styles.infoSection}>
+            <View style={styles.infoCard}>
+              <Text style={styles.infoLabel}>Name</Text>
+              <Text style={styles.infoValue}>
+                {userName || "Not set"}
+              </Text>
+            </View>
+          </View>
+
+          <View style={styles.buttonSection}>
+            <TouchableOpacity
+              style={styles.primaryButton}
+              onPress={pickImage}
+              disabled={loading}
+            >
+              <Text style={styles.primaryButtonText}>
+                {profilePic ? "Change Profile Picture" : "Add Profile Picture"}
+              </Text>
+            </TouchableOpacity>
+
+            {profilePic ? (
+              <TouchableOpacity
+                style={styles.secondaryButton}
+                onPress={removeProfilePicture}
+                disabled={loading}
+              >
+                <Text style={styles.secondaryButtonText}>
+                  Remove Profile Picture
+                </Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+
+          <View style={styles.infoTextContainer}>
+            <Text style={styles.infoText}>
+              • Only JPG and PNG images are allowed
+            </Text>
+            <Text style={styles.infoText}>
+              • Your profile picture will be visible to all users
+            </Text>
+          </View>
+        </View>
+      </>
+    )}
+  </SafeAreaView>
+);
 
     return (
         <SafeAreaView style={styles.container}>
@@ -285,10 +372,7 @@ const ProfileScreen = () => {
                         <Text style={styles.infoValue}>{userName || 'Not set'}</Text>
                     </View>
 
-                    <View style={styles.infoCard}>
-                        <Text style={styles.infoLabel}>Email</Text>
-                        <Text style={styles.infoValue}>{userEmail || 'Not set'}</Text>
-                    </View>
+                    
                 </View>
 
                 <View style={styles.buttonSection}>

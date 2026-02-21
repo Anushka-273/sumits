@@ -42,7 +42,6 @@ const HomeScreen = () => {
   const [search, setSearch] = useState("");
   const [selectedTab, setSelectedTab] = useState(TAB_CHATS);
   const [userName, setUserName] = useState("");
-  const [userEmail, setUserEmail] = useState("");
   const [profilePic, setProfilePic] = useState("");
 
   const [profileMenuVisible, setProfileMenuVisible] = useState(false);
@@ -182,7 +181,6 @@ const HomeScreen = () => {
           if (response.data.success && response.data.user) {
             const user = response.data.user;
             setUserName(user.fullName || "");
-            setUserEmail(user.email || "");
             setProfilePic(user.profilePic || "");
           }
         } catch (apiError) {
@@ -220,7 +218,6 @@ const HomeScreen = () => {
           if (response.data.success && response.data.user) {
             const user = response.data.user;
             setUserName(user.fullName || "");
-            setUserEmail(user.email || "");
             setProfilePic(user.profilePic || "");
           }
         } catch (err) {
@@ -512,9 +509,7 @@ const HomeScreen = () => {
                 <Text style={styles.drawerUserName} numberOfLines={1}>
                   {userName || "User"}
                 </Text>
-                <Text style={styles.drawerUserEmail} numberOfLines={1}>
-                  {userEmail || "user@example.com"}
-                </Text>
+                
               </View>
             </View>
 
@@ -736,12 +731,7 @@ const styles = StyleSheet.create({
     color: "#FFFFFF",
     marginBottom: 4,
   },
-  drawerUserEmail: {
-    fontSize: 14,
-    fontWeight: "400",
-    color: "#FFFFFF",
-    opacity: 0.9,
-  },
+
   drawerMenu: {
     flex: 1,
     paddingTop: 8,
