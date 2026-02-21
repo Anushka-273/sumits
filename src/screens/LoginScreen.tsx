@@ -16,18 +16,12 @@ import { useNavigation } from "@react-navigation/native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { api } from "../utils/api";
 import { COLORS } from "../constants/colors";
-import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
-import { RootStackParamList } from "../navigation/AppNavigator";
 import SystemNavigationBar from "react-native-system-navigation-bar";
-import { pushService } from '../services/pushNotificationService';
 
-
-type LoginScreenProp = NativeStackNavigationProp<RootStackParamList, "Login">;
 
 const LoginScreen = () => {
-  const navigation = useNavigation<LoginScreenProp>();
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
+  const navigation = useNavigation<any>();
+  const [phone, setPhone] = useState("");
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -37,46 +31,39 @@ const LoginScreen = () => {
     }
   }, []);
 
-  const handleLogin = async () => {
-    if (!email || !password) {
-      Alert.alert("Missing Fields", "Please enter both email and password.");
-      return;
+const handleRequestOTP = async () => {
+  if (phone.length !== 10) {
+    Alert.alert("Invalid Phone", "Enter valid 10-digit phone number");
+    return;
+  }
+
+  try {
+    setLoading(true);
+
+    await api.post("/api/auth/request-otp", { phone });
+
+    navigation.navigate("Otp", {
+      phone,
+      source: "login",
+    });
+
+  } catch (error: any) {
+    if (error.response?.status === 404) {
+      Alert.alert(
+        "No Account Found",
+        "Phone number not registered. Please create an account."
+      );
+    } else {
+      Alert.alert(
+        "Error",
+        error.response?.data?.message || "OTP request failed"
+      );
     }
+  } finally {
+    setLoading(false);
+  }
+};
 
-    try {
-      setLoading(true);
-
-      await AsyncStorage.multiRemove(["token", "userId"]);
-
-      const res = await api.post("/api/auth/login", { email, password });
-      const data = res.data;
-
-      // STORE TOKEN
-      if (data.token) {
-        await AsyncStorage.setItem("token", data.token);
-        console.log("🔒 Token stored");
-      }
-
-      const uid = data._id || data.user?._id;
-      if (uid) {
-        await AsyncStorage.setItem("userId", uid);
-        console.log("🆔 UserId stored:", uid);
-      }
-
-      await new Promise(res => setTimeout(res, 400));
-
-      Alert.alert("Welcome!", `Hello ${data.fullName || data.user?.fullName || ""}`);
-
-      navigation.replace("Home");
-
-
-    } catch (error: any) {
-      console.error("❌ Login error:", error.response?.data || error.message);
-      Alert.alert("Login Failed", error.response?.data?.message || "Invalid credentials");
-    } finally {
-      setLoading(false);
-    }
-  };
 
   return (
     <KeyboardAvoidingView
@@ -101,47 +88,30 @@ const LoginScreen = () => {
         {/* Form Container */}
         <View style={styles.formContainer}>
           <View style={styles.formCard}>
-            {/* Input Fields */}
-            <View style={styles.inputGroup}>
-              <Text style={styles.inputLabel}>Email Address</Text>
-              <TextInput
-                placeholder="Enter your email"
-                placeholderTextColor="#94a3b8"
-                style={styles.input}
-                keyboardType="email-address"
-                autoCapitalize="none"
-                autoComplete="email"
-                value={email}
-                onChangeText={setEmail}
-              />
-            </View>
+            
 
             <View style={styles.inputGroup}>
-              <Text style={styles.inputLabel}>Password</Text>
-              <TextInput
-                placeholder="Enter your password"
-                placeholderTextColor="#94a3b8"
-                secureTextEntry
-                style={styles.input}
-                autoComplete="password"
-                value={password}
-                onChangeText={setPassword}
-              />
-            </View>
+  <Text style={styles.inputLabel}>Phone Number</Text>
+  <TextInput
+    placeholder="Enter phone number"
+    keyboardType="number-pad"
+    maxLength={10}
+    style={styles.input}
+    value={phone}
+    onChangeText={setPhone}
+  />
+</View>
+
+
 
             {/* Login Button */}
             <TouchableOpacity
-              style={[styles.loginButton, loading && styles.loginButtonDisabled]}
-              onPress={handleLogin}
-              disabled={loading}
-              activeOpacity={0.9}
-            >
-              {loading ? (
-                <ActivityIndicator size="small" color="#fff" />
-              ) : (
-                <Text style={styles.loginButtonText}>Sign In</Text>
-              )}
-            </TouchableOpacity>
+  style={[styles.loginButton, loading && styles.loginButtonDisabled]}
+  onPress={handleRequestOTP}
+  disabled={loading}
+>
+  <Text style={styles.loginButtonText}>Send OTP</Text>
+</TouchableOpacity>
 
             {/* Divider */}
             <View style={styles.divider}>
@@ -152,12 +122,18 @@ const LoginScreen = () => {
 
             {/* Sign Up Link */}
             <TouchableOpacity
-              style={styles.signupButton}
-              onPress={() => navigation.navigate("Signup")}
-              activeOpacity={0.7}
-            >
-              <Text style={styles.signupButtonText}>Create New Account</Text>
-            </TouchableOpacity>
+  style={styles.signupButton}
+  activeOpacity={0.7}
+  onPress={() => {
+    if (phone.length !== 10) {
+      Alert.alert("Invalid Phone", "Enter valid 10-digit phone number");
+      return;
+    }
+    navigation.navigate("Signup", { phone });
+  }}
+>
+  <Text style={styles.signupButtonText}>Register</Text>
+</TouchableOpacity>
           </View>
         </View>
       </ScrollView>

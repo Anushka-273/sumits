@@ -6,6 +6,8 @@ interface AuthState {
     token: string | null;
     loading: boolean;
     error: string | null;
+    requiresRegistration: boolean;
+    phone: string | null;
 }
 
 const initialState: AuthState = {
@@ -13,28 +15,63 @@ const initialState: AuthState = {
     token: null,
     loading: false,
     error: null,
+    requiresRegistration: false,
+    phone: null,
 };
 
-export const loginUser = createAsyncThunk(
-    "auth/login",
-    async (data: { email: string; password: string }, { rejectWithValue }) => {
+/* =======================
+   1. REQUEST OTP
+======================= */
+export const requestOTP = createAsyncThunk(
+    "auth/requestOTP",
+    async (phone: string, { rejectWithValue }) => {
         try {
-            const res = await api.post("/auth/login", data);
+            const res = await api.post("/auth/request-otp", { phone });
             return res.data;
         } catch (error: any) {
-            return rejectWithValue(error.response?.data?.message || "Login failed");
+            return rejectWithValue(
+                error.response?.data?.message || "OTP request failed"
+            );
         }
     }
 );
 
-export const registerUser = createAsyncThunk(
-    "auth/register",
-    async (data: { name: string; email: string; password: string }, { rejectWithValue }) => {
+/* =======================
+   2. VERIFY OTP
+======================= */
+export const verifyOTP = createAsyncThunk(
+    "auth/verifyOTP",
+    async (
+        data: { phone: string; otp: string },
+        { rejectWithValue }
+    ) => {
         try {
-            const res = await api.post("/auth/register", data);
+            const res = await api.post("/auth/verify-otp", data);
             return res.data;
         } catch (error: any) {
-            return rejectWithValue(error.response?.data?.message || "Registration failed");
+            return rejectWithValue(
+                error.response?.data?.message || "OTP verification failed"
+            );
+        }
+    }
+);
+
+/* =======================
+   3. COMPLETE REGISTRATION
+======================= */
+export const completeRegistration = createAsyncThunk(
+    "auth/completeRegistration",
+    async (
+        data: { phone: string; fullName: string },
+        { rejectWithValue }
+    ) => {
+        try {
+            const res = await api.post("/auth/complete-registration", data);
+            return res.data;
+        } catch (error: any) {
+            return rejectWithValue(
+                error.response?.data?.message || "Registration failed"
+            );
         }
     }
 );
@@ -46,24 +83,53 @@ const authSlice = createSlice({
         logout: (state) => {
             state.user = null;
             state.token = null;
+            state.phone = null;
+            state.requiresRegistration = false;
         },
     },
     extraReducers: (builder) => {
         builder
-            .addCase(loginUser.pending, (state) => { state.loading = true; })
-            .addCase(loginUser.fulfilled, (state, action) => {
-                state.loading = false;
-                state.user = action.payload.user;
-                state.token = action.payload.token;
+
+            /* REQUEST OTP */
+            .addCase(requestOTP.pending, (state) => {
+                state.loading = true;
+                state.error = null;
             })
-            .addCase(loginUser.rejected, (state, action) => {
+            .addCase(requestOTP.fulfilled, (state, action) => {
+                state.loading = false;
+                state.phone = action.payload.phone;
+            })
+            .addCase(requestOTP.rejected, (state, action) => {
                 state.loading = false;
                 state.error = action.payload as string;
             })
-            .addCase(registerUser.fulfilled, (state, action) => {
+
+            /* VERIFY OTP */
+            .addCase(verifyOTP.pending, (state) => {
+                state.loading = true;
+                state.error = null;
+            })
+            .addCase(verifyOTP.fulfilled, (state, action) => {
                 state.loading = false;
+
+                if (action.payload.requiresRegistration) {
+                    state.requiresRegistration = true;
+                } else {
+                    state.user = action.payload.user;
+                    state.token = action.payload.token;
+                    state.requiresRegistration = false;
+                }
+            })
+            .addCase(verifyOTP.rejected, (state, action) => {
+                state.loading = false;
+                state.error = action.payload as string;
+            })
+
+            /* COMPLETE REGISTRATION */
+            .addCase(completeRegistration.fulfilled, (state, action) => {
                 state.user = action.payload.user;
                 state.token = action.payload.token;
+                state.requiresRegistration = false;
             });
     },
 });

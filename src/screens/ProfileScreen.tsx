@@ -315,7 +315,6 @@ const ProfileScreen = () => {
 
                 <View style={styles.infoTextContainer}>
                     <Text style={styles.infoText}>• Only JPG and PNG images are allowed</Text>
-                    <Text style={styles.infoText}>• Maximum file size: 2MB</Text>
                     <Text style={styles.infoText}>• Your profile picture will be visible to all users</Text>
                 </View>
             </View>

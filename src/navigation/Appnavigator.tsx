@@ -2,6 +2,7 @@
 import React from 'react';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import LoginScreen from '../screens/LoginScreen';
+import OtpScreen from '../screens/OtpScreen';
 import SignupScreen from '../screens/SignupScreen';
 import HomeScreen from '../screens/HomeScreen';
 import ContactsScreen from '../screens/ContactsScreen';
@@ -12,8 +13,12 @@ import ContactInfoScreen from '../screens/ContactInfoScreen';
 
 export type RootStackParamList = {
   Login: undefined;
-  Signup: undefined;
-  Home: undefined;
+Signup: { phone: string };
+Otp: {
+  phone: string;
+  source: "signup" | "login";
+};
+   Home: undefined;
   Contacts: undefined;
   Profile: undefined;
   AboutUs: undefined;
@@ -33,6 +38,7 @@ const AppNavigator = () => {
     >
       <Stack.Screen name="Login" component={LoginScreen} />
       <Stack.Screen name="Signup" component={SignupScreen} />
+      <Stack.Screen name="Otp" component={OtpScreen} />
       <Stack.Screen name="Home" component={HomeScreen} />
       <Stack.Screen name="Contacts" component={ContactsScreen} />
       <Stack.Screen name="AboutUs" component={AboutUsScreen} />

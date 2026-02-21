@@ -1,4 +1,6 @@
 // App.tsx
+import { Provider } from 'react-redux';
+import { store } from './src/features/store';
 import React, { useEffect, useState } from 'react';
 import { NavigationContainer } from '@react-navigation/native';
 import { StatusBar, Platform, Alert } from 'react-native';
@@ -116,6 +118,7 @@ const App = () => {
   };
 
   return (
+  <Provider store={store}>
     <SafeAreaProvider>
       <EncryptionProvider>  {/* ADD THIS */}
         <SocketProvider>
@@ -126,7 +129,8 @@ const App = () => {
         </SocketProvider>
       </EncryptionProvider>  {/* ADD THIS */}
     </SafeAreaProvider>
-  );
+  </Provider>
+);
 };
 
 export default App;

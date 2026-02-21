@@ -18,15 +18,18 @@ import { COLORS } from "../constants/colors";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { RootStackParamList } from "../navigation/AppNavigator";
 import SystemNavigationBar from "react-native-system-navigation-bar";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { useRoute, RouteProp } from "@react-navigation/native";
 
+type SignupRouteProp = RouteProp<RootStackParamList, "Signup">;
 type SignupScreenProp = NativeStackNavigationProp<RootStackParamList, "Signup">;
 
 const SignupScreen = () => {
   const navigation = useNavigation<SignupScreenProp>();
   const [fullName, setFullName] = useState("");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [loading, setLoading] = useState(false);
+const route = useRoute<SignupRouteProp>();
+const phone = route.params?.phone ?? "";
+ const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     if (Platform.OS === 'android') {
@@ -35,28 +38,37 @@ const SignupScreen = () => {
     }
   }, []);
 
-  const handleSignup = async () => {
-    if (!fullName || !email || !password) {
-      Alert.alert("Missing Fields", "Please fill in all fields.");
-      return;
-    }
 
-    try {
-      setLoading(true);
-      const res = await api.post("/api/auth/signup", { fullName, email, password });
-      console.log("✅ Signup success:", res.data);
-      Alert.alert("Success", "Signup successful! You can now log in.");
-      setFullName("");
-      setEmail("");
-      setPassword("");
-      navigation.navigate("Login");
-    } catch (error: any) {
-      console.error("❌ Signup error:", error.response?.data || error.message);
-      Alert.alert("Error", error.response?.data?.message || "Signup failed. Try again.");
-    } finally {
-      setLoading(false);
-    }
-  };
+const handleSignup = async () => {
+  if (!fullName.trim() || phone.length !== 10) {
+    Alert.alert("Error", "Enter valid name and phone number");
+    return;
+  }
+
+  try {
+    setLoading(true);
+
+    await api.post("/api/auth/signup", {
+      fullName,
+      phone,
+    });
+
+    Alert.alert("OTP Sent", "Please verify OTP to continue");
+
+    navigation.navigate("Otp", {
+      phone,
+      source: "signup",
+    });
+
+  } catch (error: any) {
+    Alert.alert(
+      "Signup Failed",
+      error.response?.data?.message || "Something went wrong"
+    );
+  } finally {
+    setLoading(false);
+  }
+};
 
   return (
     <KeyboardAvoidingView 
@@ -83,7 +95,7 @@ const SignupScreen = () => {
           <View style={styles.formCard}>
             {/* Full Name Input */}
             <View style={styles.inputGroup}>
-              <Text style={styles.inputLabel}>Full Name</Text>
+                            <Text style={styles.inputLabel}>Full Name</Text>
               <TextInput
                 placeholder="Enter your full name"
                 placeholderTextColor="#94a3b8"
@@ -94,35 +106,16 @@ const SignupScreen = () => {
                 autoCapitalize="words"
               />
             </View>
-
-            {/* Email Input */}
             <View style={styles.inputGroup}>
-              <Text style={styles.inputLabel}>Email Address</Text>
-              <TextInput
-                placeholder="Enter your email"
-                placeholderTextColor="#94a3b8"
-                style={styles.input}
-                keyboardType="email-address"
-                autoCapitalize="none"
-                autoComplete="email"
-                value={email}
-                onChangeText={setEmail}
-              />
-            </View>
+  <Text style={styles.inputLabel}>Phone Number</Text>
+  <TextInput
+  style={[styles.input, { backgroundColor: "#e5e7eb" }]}
+  value={phone}
+  editable={false}
+/>
+</View>
 
-            {/* Password Input */}
-            <View style={styles.inputGroup}>
-              <Text style={styles.inputLabel}>Password</Text>
-              <TextInput
-                placeholder="Create a password"
-                placeholderTextColor="#94a3b8"
-                secureTextEntry
-                style={styles.input}
-                autoComplete="password-new"
-                value={password}
-                onChangeText={setPassword}
-              />
-            </View>
+            
 
             {/* Sign Up Button */}
             <TouchableOpacity
