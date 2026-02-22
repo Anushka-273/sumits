@@ -1,66 +1,93 @@
-// src/lib/encryption/encryptionUtils.ts
-
-import CryptoJS from 'crypto-js';
-
 /**
- * Generate a conversation ID from two user IDs
- * Always generates the same ID regardless of order
+ * encryptionUtils.ts
+ * Utility functions for the E2EE system.
+ *
+ * - generateConversationId: produces a stable, order-independent ID for a chat
+ * - sequenceManager: tracks per-conversation message sequence numbers
  */
-export const generateConversationId = (userId1: string, userId2: string): string => {
-  return [userId1, userId2].sort().join('_');
-};
+
+// ─── Conversation ID ──────────────────────────────────────────────────────────
 
 /**
- * Calculate MAC (Message Authentication Code) for integrity verification
+ * Generates a stable conversation ID from two user IDs.
+ * Order-independent: generateConversationId(A, B) === generateConversationId(B, A)
+ *
+ * Used as a stable key for sequence numbers and as the `conversationId` field
+ * sent to the backend.
+ *
+ * @example
+ *   generateConversationId('user123', 'user456') => 'conv_user123_user456'
  */
-export const calculateMAC = (data: string, key: string): string => {
-  return CryptoJS.HmacSHA256(data, key).toString();
-};
+export function generateConversationId(userIdA: string, userIdB: string): string {
+  const sorted = [String(userIdA), String(userIdB)].sort();
+  return `conv_${sorted[0]}_${sorted[1]}`;
+}
+
+// ─── Sequence Manager ─────────────────────────────────────────────────────────
 
 /**
- * Calculate SHA256 hash
- */
-export const calculateSHA256 = (data: string): string => {
-  return CryptoJS.SHA256(data).toString();
-};
-
-/**
- * Generate a random encryption key
- */
-export const generateEncryptionKey = (length: number = 32): string => {
-  return CryptoJS.lib.WordArray.random(length).toString();
-};
-
-/**
- * Convert Base64 string to Buffer
- */
-export const base64ToBuffer = (base64: string): Buffer => {
-  return Buffer.from(base64, 'base64');
-};
-
-/**
- * Convert Buffer to Base64 string
- */
-export const bufferToBase64 = (buffer: Buffer): string => {
-  return buffer.toString('base64');
-};
-
-/**
- * Sequence number manager for messages
+ * Manages per-conversation sequence numbers in memory.
+ *
+ * The sequence number is included in each message sent to the backend so it
+ * can detect replayed or out-of-order messages.
+ *
+ * Sequence numbers are in-memory only (reset on app restart) because they are
+ * a replay-protection hint — the Signal Protocol's own ratchet provides
+ * cryptographic forward secrecy regardless.
  */
 class SequenceManager {
   private sequences: Map<string, number> = new Map();
 
+  /**
+   * Returns the next sequence number for a given conversation,
+   * then increments the internal counter.
+   */
   getNext(conversationId: string): number {
-    const current = this.sequences.get(conversationId) || 0;
-    const next = current + 1;
-    this.sequences.set(conversationId, next);
-    return next;
+    const current = this.sequences.get(conversationId) ?? 0;
+    this.sequences.set(conversationId, current + 1);
+    return current;
   }
 
+  /**
+   * Peek at the current sequence number without incrementing.
+   */
+  peek(conversationId: string): number {
+    return this.sequences.get(conversationId) ?? 0;
+  }
+
+  /**
+   * Reset the sequence for a given conversation.
+   * (e.g. when a session is rebuilt)
+   */
   reset(conversationId: string): void {
     this.sequences.delete(conversationId);
   }
 }
 
 export const sequenceManager = new SequenceManager();
+
+// ─── Misc Helpers ─────────────────────────────────────────────────────────────
+
+/**
+ * Safely converts an ArrayBuffer to a base64 string.
+ */
+export function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+/**
+ * Safely converts a base64 string back to an ArrayBuffer.
+ */
+export function base64ToArrayBuffer(base64: string): ArrayBuffer {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}

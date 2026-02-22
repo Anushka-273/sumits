@@ -1,79 +1,136 @@
+/**
+ * encryptionApi.ts
+ * API layer for all Signal Protocol / encryption-related backend endpoints.
+ *
+ * Backend endpoints (from Encryption_frontend_guide.docx):
+ *   POST   /api/keys/register          – Register device keys
+ *   GET    /api/keys/:userId           – Get pre-key bundle for X3DH
+ *   GET    /api/keys/:userId/identity  – Get identity key
+ *   PUT    /api/keys/signed-prekey     – Rotate signed pre-key
+ *   POST   /api/keys/one-time          – Upload new one-time pre-keys
+ */
+
 import { api } from '../utils/api';
 
-// Register device keys
-export const registerKeys = async (data: {
+// ─── Request / Response Types ─────────────────────────────────────────────────
+
+export interface RegisterKeysPayload {
   deviceId: number;
   registrationId: number;
-  identityKey: string;
+  identityKey: string; // base64 public key
   signedPreKey: {
     keyId: number;
-    publicKey: string;
-    signature: string;
+    publicKey: string;   // base64
+    signature: string;   // base64
   };
-  oneTimePreKeys: Array<{
+  oneTimePreKeys?: {
     keyId: number;
-    publicKey: string;
-  }>;
-}) => {
-  return api.post('/api/keys/register', data);
-};
+    publicKey: string;   // base64
+  }[];
+}
 
-// Get pre-key bundle for recipient
-export const getPreKeyBundle = async (userId: string) => {
-  const response = await api.get(`/api/keys/${userId}`);
-  const data = response.data;
-  
-  // ✅ Backend returns { devices: [...] } - take first device
-  if (data.devices && data.devices.length > 0) {
-    return data.devices[0];
-  }
-  // Fallback if backend returns directly
-  return data;
-};
+export interface SignedPreKeyUpdate {
+  keyId: number;
+  publicKey: string;  // base64
+  signature: string;  // base64
+}
 
-// Get identity key
-export const getIdentityKey = async (userId: string) => {
-  const response = await api.get(`/api/keys/${userId}/identity`);
-  return response.data;
-};
+export interface OneTimePreKey {
+  keyId: number;
+  publicKey: string;  // base64
+}
 
-// Upload encrypted file
-export const uploadEncryptedFile = async (
-  file: Blob,
-  metadata: {
-    fileName: string;
-    fileSize: number;
-    mimeType: string;
-    encryptedFileKey: string;
-    mac: string;
-    sha256: string;
-    conversationId: string;
-  }
-) => {
-  const formData = new FormData();
-  formData.append('file', file);
-  formData.append('fileName', metadata.fileName);
-  formData.append('fileSize', metadata.fileSize.toString());
-  formData.append('mimeType', metadata.mimeType);
-  formData.append('encryptedFileKey', metadata.encryptedFileKey);
-  formData.append('mac', metadata.mac);
-  formData.append('sha256', metadata.sha256);
-  formData.append('conversationId', metadata.conversationId);
+/**
+ * Shape of the pre-key bundle returned by GET /api/keys/:userId
+ * Used by SessionBuilder for X3DH key agreement.
+ */
+export interface PreKeyBundleResponse {
+  deviceId: number;
+  registrationId: number;
+  identityKey: string;   // base64
+  signedPreKey: {
+    keyId: number;
+    publicKey: string;   // base64
+    signature: string;   // base64
+  };
+  preKey?: {
+    keyId: number;
+    publicKey: string;   // base64
+  };
+}
 
-  return api.post('/api/files/upload', formData, {
-    headers: {
-      'Content-Type': 'multipart/form-data',
-    },
-  });
-};
+export interface IdentityKeyResponse {
+  deviceId: number;
+  identityKey: string;  // base64
+}
 
-// Get encrypted file
-export const getEncryptedFile = async (fileId: string) => {
-  const response = await api.get(`/api/files/${fileId}`);
-  return response.data;
-};
+// ─── API Calls ────────────────────────────────────────────────────────────────
 
-// Delete encrypted file
-export const deleteEncryptedFile = async (fileId: string) => {
-  return api.delete(`/api/files/${fileId}`);
+export const encryptionApi = {
+
+  /**
+   * Register this device's Signal Protocol keys with the backend.
+   * Called once after generating keys on first login.
+   */
+  async registerKeys(payload: RegisterKeysPayload): Promise<void> {
+    try {
+      await api.post('/api/keys/register', payload);
+      console.log('✅ [encryptionApi] Keys registered with backend');
+    } catch (err: any) {
+      // If keys are already registered (e.g. app reinstall), backend may return 409.
+      // Treat this as non-fatal — the existing keys on the server are still valid.
+      if (err?.response?.status === 409) {
+        console.warn('⚠️ [encryptionApi] Keys already registered (409) — skipping');
+        return;
+      }
+      console.error('❌ [encryptionApi] registerKeys failed:', err?.response?.data || err.message);
+      throw err;
+    }
+  },
+
+  /**
+   * Fetch a recipient's pre-key bundle to establish a Signal session (X3DH).
+   * GET /api/keys/:userId
+   */
+  async getPreKeyBundle(userId: string): Promise<PreKeyBundleResponse> {
+    const res = await api.get<{ devices: PreKeyBundleResponse[] } | PreKeyBundleResponse>(
+      `/api/keys/${userId}`
+    );
+
+    // Backend may wrap in { devices: [...] } or return a single bundle directly
+    const data = res.data as any;
+    if (data?.devices && Array.isArray(data.devices) && data.devices.length > 0) {
+      return data.devices[0];
+    }
+    return data as PreKeyBundleResponse;
+  },
+
+  /**
+   * Fetch the identity key for a user (used for identity verification).
+   * GET /api/keys/:userId/identity
+   */
+  async getIdentityKey(userId: string): Promise<IdentityKeyResponse[]> {
+    const res = await api.get<IdentityKeyResponse[]>(`/api/keys/${userId}/identity`);
+    return res.data;
+  },
+
+  /**
+   * Rotate the signed pre-key on the backend.
+   * PUT /api/keys/signed-prekey
+   * Should be called periodically (e.g. every 7 days).
+   */
+  async updateSignedPreKey(signedPreKey: SignedPreKeyUpdate): Promise<void> {
+    await api.put('/api/keys/signed-prekey', { signedPreKey });
+    console.log('✅ [encryptionApi] Signed pre-key updated');
+  },
+
+  /**
+   * Upload a new batch of one-time pre-keys to the backend.
+   * POST /api/keys/one-time
+   * Called when the backend signals that pre-keys are running low.
+   */
+  async uploadOneTimePreKeys(preKeys: OneTimePreKey[]): Promise<void> {
+    await api.post('/api/keys/one-time', { preKeys });
+    console.log(`✅ [encryptionApi] Uploaded ${preKeys.length} one-time pre-keys`);
+  },
 };

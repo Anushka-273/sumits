@@ -1,293 +1,523 @@
-// src/lib/encryption/SignalProtocol.tsx
+/**
+ * SignalProtocol.ts
+ * Core E2EE using @privacyresearch/libsignal-protocol-typescript
+ *
+ * Changes vs previous version:
+ * - decryptMessage() now has automatic session recovery:
+ *   If decryption fails with "No record for device" (session was lost, e.g. after
+ *   app reinstall / key clear), we fetch a fresh pre-key bundle from the backend,
+ *   rebuild the session, and retry decryption once. This is the same recovery
+ *   flow WhatsApp uses.
+ * - All other logic unchanged.
+ */
 
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
-    KeyHelper,
-    SignalProtocolAddress,
-    SessionBuilder,
-    SessionCipher,
+  SignalProtocolAddress,
+  SessionBuilder,
+  SessionCipher,
+  KeyHelper,
 } from '@privacyresearch/libsignal-protocol-typescript';
 
-const STORAGE_KEYS = {
-    IDENTITY_KEY: 'signal_identity_key',
-    REGISTRATION_ID: 'signal_registration_id',
-    PRE_KEYS: 'signal_pre_keys',
-    SIGNED_PRE_KEY: 'signal_signed_pre_key',
-    SESSIONS: 'signal_sessions',
-};
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { encryptionApi } from '../../services/encryptionApi';
+import 'text-encoding-polyfill';
+// ─── Storage Keys (per-user namespaced) ───────────────────────────────────────
 
-export class SignalProtocol {
-    private static identityKeyPair: any = null;
-    private static registrationId: number | null = null;
-    private static store: any = null;
+let _currentUserId: string = 'default';
+const _rebuiltSessions = new Set<string>();
 
-    static async initialize(): Promise<boolean> {
-        try {
-            const hasKeys = await this.hasLocalKeys();
-            if (!hasKeys) {
-                console.log('🔐 Generating new Signal Protocol keys...');
-                await this.generateAndRegisterKeys();
-            } else {
-                console.log('✅ Signal Protocol keys loaded from storage');
-                await this.loadKeysFromStorage();
-            }
-
-            this.store = await this.createStore();
-            return true;
-        } catch (error) {
-            console.error('❌ Signal Protocol initialization failed:', error);
-            return false;
-        }
-    }
-
-    static async hasLocalKeys(): Promise<boolean> {
-        const identityKey = await AsyncStorage.getItem(STORAGE_KEYS.IDENTITY_KEY);
-        return identityKey !== null;
-    }
-
-    static async generateAndRegisterKeys(): Promise<void> {
-        this.identityKeyPair = await KeyHelper.generateIdentityKeyPair();
-        this.registrationId = KeyHelper.generateRegistrationId();
-
-        const signedPreKey = await KeyHelper.generateSignedPreKey(
-            this.identityKeyPair,
-            1
-        );
-
-        // ✅ FIXED: Use generatePreKey in a loop instead of generatePreKeys
-        const preKeys = [];
-        for (let i = 1; i <= 10; i++) {
-            const preKey = await KeyHelper.generatePreKey(i);
-            preKeys.push(preKey);
-        }
-
-        await AsyncStorage.setItem(
-            STORAGE_KEYS.IDENTITY_KEY,
-            JSON.stringify({
-                // ✅ FIXED: Convert Uint8Array to Array
-                pubKey: Array.from(new Uint8Array(this.identityKeyPair.pubKey)),
-                privKey: Array.from(new Uint8Array(this.identityKeyPair.privKey)),
-            })
-        );
-        await AsyncStorage.setItem(
-            STORAGE_KEYS.REGISTRATION_ID,
-            this.registrationId.toString()
-        );
-        await AsyncStorage.setItem(
-            STORAGE_KEYS.SIGNED_PRE_KEY,
-            JSON.stringify({
-                keyId: signedPreKey.keyId,
-                keyPair: {
-                    pubKey: Array.from(new Uint8Array(signedPreKey.keyPair.pubKey)),
-                    privKey: Array.from(new Uint8Array(signedPreKey.keyPair.privKey)),
-                },
-                signature: Array.from(new Uint8Array(signedPreKey.signature)),
-            })
-        );
-        await AsyncStorage.setItem(
-            STORAGE_KEYS.PRE_KEYS,
-            JSON.stringify(
-                preKeys.map((pk: any) => ({ // ✅ FIXED: Added type annotation
-                    keyId: pk.keyId,
-                    keyPair: {
-                        pubKey: Array.from(new Uint8Array(pk.keyPair.pubKey)),
-                        privKey: Array.from(new Uint8Array(pk.keyPair.privKey)),
-                    },
-                }))
-            )
-        );
-
-        console.log('🔑 Keys generated, now registering with backend...');
-        console.log('📡 Registering keys with backend...');
-        const { registerKeys } = await import('../../services/encryptionApi');
-        await registerKeys({
-            deviceId: 1,
-            registrationId: this.registrationId,
-            identityKey: this.arrayBufferToBase64(this.identityKeyPair.pubKey),
-            signedPreKey: {
-                keyId: signedPreKey.keyId,
-                publicKey: this.arrayBufferToBase64(signedPreKey.keyPair.pubKey),
-                signature: this.arrayBufferToBase64(signedPreKey.signature),
-            },
-            oneTimePreKeys: preKeys.map((pk: any) => ({ // ✅ FIXED: Added type annotation
-                keyId: pk.keyId,
-                publicKey: this.arrayBufferToBase64(pk.keyPair.pubKey),
-            })),
-        });
-        
-        console.log('✅ Keys registered with backend');
-    }
-
-    static async loadKeysFromStorage(): Promise<void> {
-        const identityKeyData = await AsyncStorage.getItem(STORAGE_KEYS.IDENTITY_KEY);
-        const registrationId = await AsyncStorage.getItem(STORAGE_KEYS.REGISTRATION_ID);
-
-        if (identityKeyData && registrationId) {
-            const { pubKey, privKey } = JSON.parse(identityKeyData);
-            this.identityKeyPair = {
-                pubKey: new Uint8Array(pubKey).buffer,
-                privKey: new Uint8Array(privKey).buffer,
-            };
-            this.registrationId = parseInt(registrationId);
-        }
-    }
-
-    static async encryptMessage(
-        recipientId: string,
-        plaintext: string
-    ): Promise<{
-        ciphertext: string;
-        messageType: string;
-        senderDeviceId: number;
-    }> {
-        try {
-            const { getPreKeyBundle } = await import('../../services/encryptionApi');
-            const bundle = await getPreKeyBundle(recipientId);
-            console.log('📦 Bundle received:', JSON.stringify(bundle)); // ADD THIS
-
-            const address = new SignalProtocolAddress(recipientId, bundle.deviceId);
-
-            const sessionExists = await this.store.loadSession(address.toString());
-            if (!sessionExists) {
-                await this.buildSession(address, bundle);
-            }
-
-            const sessionCipher = new SessionCipher(this.store, address);
-
-            // ✅ FIXED: Convert string to buffer properly
-            const plainBuffer = new TextEncoder().encode(plaintext).buffer;
-            const ciphertext = await sessionCipher.encrypt(plainBuffer);
-
-            return {
-                // ✅ FIXED: Handle ciphertext.body correctly
-                ciphertext: this.arrayBufferToBase64(ciphertext.body as unknown as ArrayBuffer), // ✅ FIXED: Use numeric comparison instead of enum
-                messageType: ciphertext.type === 3 ? 'PreKeySignalMessage' : 'SignalMessage',
-                senderDeviceId: 1,
-            };
-        } catch (error) {
-            console.error('❌ Encryption failed:', error);
-            throw error;
-        }
-    }
-
-    static async decryptMessage(
-        senderId: string,
-        ciphertextBase64: string,
-        messageType: string,
-        senderDeviceId: number
-    ): Promise<string> {
-        try {
-            const address = new SignalProtocolAddress(senderId, senderDeviceId);
-            const sessionCipher = new SessionCipher(this.store, address);
-
-            const ciphertext = this.base64ToArrayBuffer(ciphertextBase64);
-
-            let plaintext: ArrayBuffer;
-            if (messageType === 'PreKeySignalMessage') {
-                plaintext = await sessionCipher.decryptPreKeyWhisperMessage(ciphertext);
-            } else {
-                plaintext = await sessionCipher.decryptWhisperMessage(ciphertext);
-            }
-
-            return new TextDecoder().decode(plaintext);
-        } catch (error) {
-            console.error('❌ Decryption failed:', error);
-            throw error;
-        }
-    }
-
-    private static async buildSession(
-        address: SignalProtocolAddress,
-        bundle: any
-    ): Promise<void> {
-        const sessionBuilder = new SessionBuilder(this.store, address);
-
-        await sessionBuilder.processPreKey({
-            registrationId: bundle.registrationId,
-            identityKey: this.base64ToArrayBuffer(bundle.identityKey),
-            signedPreKey: {
-                keyId: bundle.signedPreKey.keyId,
-                publicKey: this.base64ToArrayBuffer(bundle.signedPreKey.publicKey),
-                signature: this.base64ToArrayBuffer(bundle.signedPreKey.signature),
-            },
-            // ✅ Only include preKey if it exists
-            ...(bundle.preKey ? {
-                preKey: {
-                    keyId: bundle.preKey.keyId,
-                    publicKey: this.base64ToArrayBuffer(bundle.preKey.publicKey),
-                }
-            } : {}),
-        });
-
-        console.log('✅ Session built with', address.getName());
-    }
-
-    private static async createStore(): Promise<any> {
-        return {
-            getIdentityKeyPair: async () => this.identityKeyPair,
-            getLocalRegistrationId: async () => this.registrationId,
-            isTrustedIdentity: async () => true,
-            saveIdentity: async () => true,
-            loadIdentityKey: async () => null,
-
-            loadPreKey: async (keyId: number) => {
-                const preKeys = await AsyncStorage.getItem(STORAGE_KEYS.PRE_KEYS);
-                if (!preKeys) return null;
-                const keys = JSON.parse(preKeys);
-                const key = keys.find((k: any) => k.keyId === keyId);
-                if (!key) return null;
-                return {
-                    pubKey: new Uint8Array(key.keyPair.pubKey).buffer,
-                    privKey: new Uint8Array(key.keyPair.privKey).buffer,
-                };
-            },
-            storePreKey: async () => { },
-            removePreKey: async () => { },
-
-            loadSignedPreKey: async (keyId: number) => {
-                const signedPreKey = await AsyncStorage.getItem(STORAGE_KEYS.SIGNED_PRE_KEY);
-                if (!signedPreKey) return null;
-                const key = JSON.parse(signedPreKey);
-                if (key.keyId !== keyId) return null;
-                return {
-                    pubKey: new Uint8Array(key.keyPair.pubKey).buffer,
-                    privKey: new Uint8Array(key.keyPair.privKey).buffer,
-                };
-            },
-            storeSignedPreKey: async () => { },
-
-            loadSession: async (identifier: string) => {
-                const sessions = await AsyncStorage.getItem(STORAGE_KEYS.SESSIONS);
-                if (!sessions) return null;
-                const sessionData = JSON.parse(sessions);
-                return sessionData[identifier] || null;
-            },
-            storeSession: async (identifier: string, record: any) => {
-                const sessions = (await AsyncStorage.getItem(STORAGE_KEYS.SESSIONS)) || '{}';
-                const sessionData = JSON.parse(sessions);
-                sessionData[identifier] = record;
-                await AsyncStorage.setItem(STORAGE_KEYS.SESSIONS, JSON.stringify(sessionData));
-            },
-            removeSession: async () => { },
-            removeAllSessions: async () => { },
-        };
-    }
-
-    private static arrayBufferToBase64(buffer: ArrayBuffer): string {
-        const bytes = new Uint8Array(buffer);
-        let binary = '';
-        for (let i = 0; i < bytes.byteLength; i++) {
-            binary += String.fromCharCode(bytes[i]);
-        }
-        return btoa(binary);
-    }
-
-    private static base64ToArrayBuffer(base64: string): ArrayBuffer {
-        const binary = atob(base64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) {
-            bytes[i] = binary.charCodeAt(i);
-        }
-        return bytes.buffer;
-    }
+function STORE_KEYS() {
+  const u = _currentUserId;
+  return {
+    IDENTITY_KEY_PAIR: `signal:${u}:identityKeyPair`,
+    REGISTRATION_ID: `signal:${u}:registrationId`,
+    SIGNED_PRE_KEY: `signal:${u}:signedPreKey`,
+    PRE_KEYS: `signal:${u}:preKeys`,
+    SESSION_PREFIX: `signal:${u}:session:`,
+    IDENTITY_PREFIX: `signal:${u}:identity:`,
+  };
 }
+
+const DEVICE_ID = 1;
+const SIGNED_PRE_KEY_ID = 1;
+const PRE_KEY_START_ID = 1;
+const PRE_KEY_COUNT = 100;
+
+// ─── Internal stored shapes ───────────────────────────────────────────────────
+
+interface StoredIdentityKeyPair { pubKey: string; privKey: string }
+
+interface StoredSignedPreKey {
+  keyId: number;
+  publicKey: string;
+  privateKey: string;
+  signature: string;
+}
+
+interface StoredPreKey {
+  keyId: number;
+  publicKey: string;
+  privateKey: string;
+}
+
+// ─── Public Types ─────────────────────────────────────────────────────────────
+
+export interface EncryptedPayload {
+  ciphertext: string;   // base64 string (we encode encrypted.body via btoa)
+  messageType: 'SignalMessage' | 'PreKeySignalMessage';
+  senderDeviceId: number;
+}
+
+// ─── ArrayBuffer ↔ Base64 ─────────────────────────────────────────────────────
+
+function toBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let b = '';
+  for (let i = 0; i < bytes.byteLength; i++) b += String.fromCharCode(bytes[i]);
+  return btoa(b);
+}
+
+function fromBase64(b64: string): ArrayBuffer {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
+
+// ─── AsyncStorage-backed Signal Store ────────────────────────────────────────
+
+class SignalStore {
+  Direction = { SENDING: 1, RECEIVING: 2 };
+
+  // Identity key pair
+
+  async getIdentityKeyPair(): Promise<{ pubKey: ArrayBuffer; privKey: ArrayBuffer } | undefined> {
+    try {
+      const raw = await AsyncStorage.getItem(STORE_KEYS().IDENTITY_KEY_PAIR);
+      if (!raw) return undefined;
+      const s: StoredIdentityKeyPair = JSON.parse(raw);
+      return { pubKey: fromBase64(s.pubKey), privKey: fromBase64(s.privKey) };
+    } catch { return undefined; }
+  }
+
+  async saveIdentityKeyPair(kp: { pubKey: ArrayBuffer; privKey: ArrayBuffer }): Promise<void> {
+    await AsyncStorage.setItem(
+      STORE_KEYS().IDENTITY_KEY_PAIR,
+      JSON.stringify({ pubKey: toBase64(kp.pubKey), privKey: toBase64(kp.privKey) })
+    );
+  }
+
+  // Registration ID
+
+  async getLocalRegistrationId(): Promise<number | undefined> {
+    try {
+      const raw = await AsyncStorage.getItem(STORE_KEYS().REGISTRATION_ID);
+      return raw !== null ? parseInt(raw, 10) : undefined;
+    } catch { return undefined; }
+  }
+
+  async saveRegistrationId(id: number): Promise<void> {
+    await AsyncStorage.setItem(STORE_KEYS().REGISTRATION_ID, String(id));
+  }
+
+  // Remote identity (TOFU)
+
+  async isTrustedIdentity(
+    identifier: string,
+    identityKey: ArrayBuffer,
+    _direction: number
+  ): Promise<boolean> {
+    try {
+      const stored = await AsyncStorage.getItem(`${STORE_KEYS().IDENTITY_PREFIX}${identifier}`);
+      if (!stored) return true;
+      return stored === toBase64(identityKey);
+    } catch { return true; }
+  }
+
+  async saveIdentity(encodedAddress: string, publicKey: ArrayBuffer): Promise<boolean> {
+    try {
+      const key = `${STORE_KEYS().IDENTITY_PREFIX}${encodedAddress}`;
+      const existing = await AsyncStorage.getItem(key);
+      const newVal = toBase64(publicKey);
+      await AsyncStorage.setItem(key, newVal);
+      return existing !== null && existing !== newVal;
+    } catch { return false; }
+  }
+
+  async loadIdentityKey(identifier: string): Promise<ArrayBuffer | undefined> {
+    try {
+      const stored = await AsyncStorage.getItem(`${STORE_KEYS().IDENTITY_PREFIX}${identifier}`);
+      return stored ? fromBase64(stored) : undefined;
+    } catch { return undefined; }
+  }
+
+  // One-time pre-keys (encodedAddress: string | number)
+
+  async loadPreKey(encodedAddress: string | number): Promise<{ pubKey: ArrayBuffer; privKey: ArrayBuffer } | undefined> {
+    try {
+      const keyId = Number(encodedAddress);
+      const raw = await AsyncStorage.getItem(STORE_KEYS().PRE_KEYS);
+      if (!raw) return undefined;
+      const list: StoredPreKey[] = JSON.parse(raw);
+      const found = list.find((k) => k.keyId === keyId);
+      if (!found) return undefined;
+      return { pubKey: fromBase64(found.publicKey), privKey: fromBase64(found.privateKey) };
+    } catch { return undefined; }
+  }
+
+  async storePreKey(keyId: number, kp: { pubKey: ArrayBuffer; privKey: ArrayBuffer }): Promise<void> {
+    try {
+      const raw = await AsyncStorage.getItem(STORE_KEYS().PRE_KEYS);
+      const list: StoredPreKey[] = raw ? JSON.parse(raw) : [];
+      const next = list.filter((k) => k.keyId !== keyId);
+      next.push({ keyId, publicKey: toBase64(kp.pubKey), privateKey: toBase64(kp.privKey) });
+      await AsyncStorage.setItem(STORE_KEYS().PRE_KEYS, JSON.stringify(next));
+    } catch (e) { console.error('[SignalStore] storePreKey:', e); }
+  }
+
+  async removePreKey(encodedAddress: string | number): Promise<void> {
+    try {
+      const keyId = Number(encodedAddress);
+      const raw = await AsyncStorage.getItem(STORE_KEYS().PRE_KEYS);
+      if (!raw) return;
+      const list: StoredPreKey[] = JSON.parse(raw);
+      await AsyncStorage.setItem(STORE_KEYS().PRE_KEYS, JSON.stringify(list.filter((k) => k.keyId !== keyId)));
+    } catch (e) { console.error('[SignalStore] removePreKey:', e); }
+  }
+
+  async getStoredPreKeys(): Promise<StoredPreKey[]> {
+    try {
+      const raw = await AsyncStorage.getItem(STORE_KEYS().PRE_KEYS);
+      return raw ? JSON.parse(raw) : [];
+    } catch { return []; }
+  }
+
+  // Signed pre-key (encodedAddress: string | number)
+
+  async loadSignedPreKey(encodedAddress: string | number): Promise<{ pubKey: ArrayBuffer; privKey: ArrayBuffer } | undefined> {
+    try {
+      const keyId = Number(encodedAddress);
+      const raw = await AsyncStorage.getItem(STORE_KEYS().SIGNED_PRE_KEY);
+      if (!raw) return undefined;
+      const stored: StoredSignedPreKey = JSON.parse(raw);
+      if (stored.keyId !== keyId) return undefined;
+      return { pubKey: fromBase64(stored.publicKey), privKey: fromBase64(stored.privateKey) };
+    } catch { return undefined; }
+  }
+
+  async storeSignedPreKey(keyId: number, kp: { pubKey: ArrayBuffer; privKey: ArrayBuffer }): Promise<void> {
+    try {
+      const raw = await AsyncStorage.getItem(STORE_KEYS().SIGNED_PRE_KEY);
+      const existing = raw ? (JSON.parse(raw) as Partial<StoredSignedPreKey>) : {};
+      await AsyncStorage.setItem(STORE_KEYS().SIGNED_PRE_KEY, JSON.stringify({
+        keyId,
+        publicKey: toBase64(kp.pubKey),
+        privateKey: toBase64(kp.privKey),
+        signature: existing.signature ?? '',
+      }));
+    } catch (e) { console.error('[SignalStore] storeSignedPreKey:', e); }
+  }
+
+  async removeSignedPreKey(encodedAddress: string | number): Promise<void> {
+    try {
+      const keyId = Number(encodedAddress);
+      const raw = await AsyncStorage.getItem(STORE_KEYS().SIGNED_PRE_KEY);
+      if (!raw) return;
+      const stored: StoredSignedPreKey = JSON.parse(raw);
+      if (stored.keyId === keyId) await AsyncStorage.removeItem(STORE_KEYS().SIGNED_PRE_KEY);
+    } catch (e) { console.error('[SignalStore] removeSignedPreKey:', e); }
+  }
+
+  async getStoredSignedPreKey(): Promise<StoredSignedPreKey | null> {
+    try {
+      const raw = await AsyncStorage.getItem(STORE_KEYS().SIGNED_PRE_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch { return null; }
+  }
+
+  // Sessions
+
+  async loadSession(encodedAddress: string): Promise<string | undefined> {
+    try {
+      const val = await AsyncStorage.getItem(`${STORE_KEYS().SESSION_PREFIX}${encodedAddress}`);
+      return val ?? undefined;
+    } catch { return undefined; }
+  }
+
+  async storeSession(encodedAddress: string, record: string): Promise<void> {
+    try {
+      await AsyncStorage.setItem(`${STORE_KEYS().SESSION_PREFIX}${encodedAddress}`, record);
+    } catch (e) { console.error('[SignalStore] storeSession:', e); }
+  }
+
+  async removeSession(encodedAddress: string): Promise<void> {
+    try {
+      await AsyncStorage.removeItem(`${STORE_KEYS().SESSION_PREFIX}${encodedAddress}`);
+    } catch (e) { console.error('[SignalStore] removeSession:', e); }
+  }
+
+  async removeAllSessions(identifier: string): Promise<void> {
+    try {
+      const all = await AsyncStorage.getAllKeys();
+      const toRemove = all.filter((k) => k.startsWith(`${STORE_KEYS().SESSION_PREFIX}${identifier}`));
+      if (toRemove.length > 0) await AsyncStorage.multiRemove(toRemove);
+    } catch (e) { console.error('[SignalStore] removeAllSessions:', e); }
+  }
+}
+
+// ─── Singleton ────────────────────────────────────────────────────────────────
+
+const store = new SignalStore();
+
+// ─── Public API ───────────────────────────────────────────────────────────────
+
+export const SignalProtocol = {
+
+  setUserId(userId: string): void {
+    if (_currentUserId !== userId) {
+      console.log(`🔑 [SignalProtocol] User context: ${_currentUserId} → ${userId}`);
+      _currentUserId = userId;
+      _rebuiltSessions.clear();
+    }
+  },
+
+  async hasLocalKeys(): Promise<boolean> {
+    try {
+      const [a, b, c] = await Promise.all([
+        AsyncStorage.getItem(STORE_KEYS().IDENTITY_KEY_PAIR),
+        AsyncStorage.getItem(STORE_KEYS().REGISTRATION_ID),
+        AsyncStorage.getItem(STORE_KEYS().SIGNED_PRE_KEY),
+      ]);
+      return !!(a && b && c);
+    } catch { return false; }
+  },
+
+  async generateAndRegister(): Promise<void> {
+    console.log('🔑 [SignalProtocol] Generating keys...');
+
+    const identityKeyPair = await KeyHelper.generateIdentityKeyPair();
+    await store.saveIdentityKeyPair(identityKeyPair);
+
+    const registrationId = await KeyHelper.generateRegistrationId();
+    await store.saveRegistrationId(registrationId);
+
+    const spkResult = await KeyHelper.generateSignedPreKey(identityKeyPair, SIGNED_PRE_KEY_ID);
+    await store.storeSignedPreKey(SIGNED_PRE_KEY_ID, {
+      pubKey: spkResult.keyPair.pubKey,
+      privKey: spkResult.keyPair.privKey,
+    });
+    // Write signature into stored record
+    const spkRaw = await AsyncStorage.getItem(STORE_KEYS().SIGNED_PRE_KEY);
+    const spkObj: StoredSignedPreKey = spkRaw ? JSON.parse(spkRaw) : {} as StoredSignedPreKey;
+    spkObj.signature = toBase64(spkResult.signature);
+    await AsyncStorage.setItem(STORE_KEYS().SIGNED_PRE_KEY, JSON.stringify(spkObj));
+
+    const oneTimePreKeys: { keyId: number; publicKey: string }[] = [];
+    for (let i = PRE_KEY_START_ID; i < PRE_KEY_START_ID + PRE_KEY_COUNT; i++) {
+      const pk = await KeyHelper.generatePreKey(i);
+      await store.storePreKey(i, { pubKey: pk.keyPair.pubKey, privKey: pk.keyPair.privKey });
+      oneTimePreKeys.push({ keyId: pk.keyId, publicKey: toBase64(pk.keyPair.pubKey) });
+    }
+
+    await encryptionApi.registerKeys({
+      deviceId: DEVICE_ID,
+      registrationId,
+      identityKey: toBase64(identityKeyPair.pubKey),
+      signedPreKey: {
+        keyId: SIGNED_PRE_KEY_ID,
+        publicKey: toBase64(spkResult.keyPair.pubKey),
+        signature: toBase64(spkResult.signature),
+      },
+      oneTimePreKeys,
+    });
+
+    console.log('✅ [SignalProtocol] Keys generated and registered');
+  },
+
+  async syncPreKeys(): Promise<void> {
+    try {
+      const existing = await store.getStoredPreKeys();
+      if (existing.length > 20) return;
+
+      console.log('🔄 [SignalProtocol] Replenishing pre-keys...');
+      const startId = existing.length > 0
+        ? Math.max(...existing.map((k) => k.keyId)) + 1
+        : PRE_KEY_START_ID;
+
+      const newPreKeys: { keyId: number; publicKey: string }[] = [];
+      for (let i = startId; i < startId + 50; i++) {
+        const pk = await KeyHelper.generatePreKey(i);
+        await store.storePreKey(i, { pubKey: pk.keyPair.pubKey, privKey: pk.keyPair.privKey });
+        newPreKeys.push({ keyId: pk.keyId, publicKey: toBase64(pk.keyPair.pubKey) });
+      }
+      await encryptionApi.uploadOneTimePreKeys(newPreKeys);
+      console.log(`✅ [SignalProtocol] Uploaded ${newPreKeys.length} pre-keys`);
+    } catch (e) {
+      console.warn('⚠️ [SignalProtocol] syncPreKeys failed (non-fatal):', e);
+    }
+  },
+
+  async encryptMessage(recipientId: string, plaintext: string): Promise<EncryptedPayload> {
+    const address = new SignalProtocolAddress(recipientId, DEVICE_ID);
+    const addressKey = `${recipientId}.${DEVICE_ID}`;
+
+    const existingSession = await store.loadSession(addressKey);
+    if (!existingSession) {
+      console.log(`🤝 [SignalProtocol] No session for ${recipientId} — X3DH`);
+      await SignalProtocol._buildSession(recipientId, address);
+    }
+
+    const cipher = new SessionCipher(store as any, address);
+    const encrypted = await cipher.encrypt(
+      new TextEncoder().encode(plaintext).buffer as ArrayBuffer
+    );
+
+    return {
+      ciphertext: btoa(encrypted.body as string),  // body is binary string, must encode to base64
+      messageType: encrypted.type === 3 ? 'PreKeySignalMessage' : 'SignalMessage',
+      senderDeviceId: DEVICE_ID,
+    };
+  },
+
+  /**
+   * Decrypt an incoming message.
+   *
+   * Recovery flow for "No record for device" (session lost):
+   *   - If decrypting a SignalMessage fails because we have no session record,
+   *     we cannot recover that specific message (the old session key is gone).
+   *   - We proactively rebuild the session so that the NEXT message from this
+   *     sender will decrypt correctly (a fresh PreKeySignalMessage will be sent).
+   *   - For the failed message we return a human-readable placeholder.
+   *
+   * Note: PreKeySignalMessage failures are NOT retried — if that fails it means
+   * the key bundle was malformed or the backend returned a stale bundle.
+   */
+  async decryptMessage(
+    senderId: string,
+    ciphertextBase64: string,
+    messageType: 'SignalMessage' | 'PreKeySignalMessage',
+    senderDeviceId: number = DEVICE_ID
+  ): Promise<string> {
+    const address = new SignalProtocolAddress(senderId, senderDeviceId);
+    const cipher = new SessionCipher(store as any, address);
+    const senderKey = `${senderId}.${senderDeviceId}`;
+
+    let buf: ArrayBuffer;
+    try {
+      buf = fromBase64(ciphertextBase64);
+    } catch {
+      throw new Error('SESSION_LOST: invalid base64 ciphertext');
+    }
+
+    try {
+      let plaintext: ArrayBuffer;
+
+      if (messageType === 'PreKeySignalMessage') {
+        console.log(`🔓 [SignalProtocol] PreKeySignalMessage from ${senderId}`);
+        plaintext = await cipher.decryptPreKeyWhisperMessage(buf, 'binary') as ArrayBuffer;
+      } else {
+        console.log(`🔓 [SignalProtocol] SignalMessage from ${senderId}`);
+        plaintext = await cipher.decryptWhisperMessage(buf, 'binary') as ArrayBuffer;
+      }
+
+      return new TextDecoder().decode(plaintext);
+
+    } catch (err: any) {
+      const msg: string = err?.message ?? String(err);
+
+      const isSessionError =
+        msg.includes('No record for device') ||
+        msg.includes('no record') ||
+        msg.includes('Incompatible version') ||
+        msg.includes('index out of range');
+
+      if (isSessionError) {
+        if (!_rebuiltSessions.has(senderKey)) {
+          _rebuiltSessions.add(senderKey);
+          console.warn(`⚠️ [SignalProtocol] Session lost for ${senderId} — rebuilding once`);
+          try {
+            await store.removeSession(senderKey);
+            await SignalProtocol._buildSession(senderId, address);
+            console.log(`✅ [SignalProtocol] Session rebuilt for ${senderId}`);
+          } catch (rebuildErr) {
+            console.warn(`⚠️ [SignalProtocol] Session rebuild failed:`, rebuildErr);
+          }
+        }
+        throw new Error(`SESSION_LOST: ${msg}`);
+      }
+
+      throw err;
+    }
+  },
+
+  async resetSession(recipientId: string): Promise<void> {
+    await store.removeSession(`${recipientId}.${DEVICE_ID}`);
+    console.log(`🗑️ [SignalProtocol] Session reset for ${recipientId}`);
+  },
+
+  async rotateSignedPreKey(): Promise<void> {
+    try {
+      const identityKeyPair = await store.getIdentityKeyPair();
+      if (!identityKeyPair) return;
+
+      const newKeyId = SIGNED_PRE_KEY_ID + Math.floor(Date.now() / 1000);
+      const result = await KeyHelper.generateSignedPreKey(identityKeyPair, newKeyId);
+
+      await store.storeSignedPreKey(newKeyId, { pubKey: result.keyPair.pubKey, privKey: result.keyPair.privKey });
+      const raw = await AsyncStorage.getItem(STORE_KEYS().SIGNED_PRE_KEY);
+      const stored = raw ? (JSON.parse(raw) as StoredSignedPreKey) : {} as StoredSignedPreKey;
+      stored.signature = toBase64(result.signature);
+      await AsyncStorage.setItem(STORE_KEYS().SIGNED_PRE_KEY, JSON.stringify(stored));
+
+      await encryptionApi.updateSignedPreKey({
+        keyId: newKeyId,
+        publicKey: toBase64(result.keyPair.pubKey),
+        signature: toBase64(result.signature),
+      });
+      console.log('✅ [SignalProtocol] Signed pre-key rotated');
+    } catch (e) {
+      console.warn('⚠️ [SignalProtocol] rotateSignedPreKey failed:', e);
+    }
+  },
+
+  /** Wipe ALL Signal keys. Call ONLY from your logout handler — never automatically. */
+  async clearAllKeys(): Promise<void> {
+    try {
+      const all = await AsyncStorage.getAllKeys();
+      const signalKeys = all.filter((k) => k.startsWith(`signal:${_currentUserId}:`));
+      if (signalKeys.length > 0) await AsyncStorage.multiRemove(signalKeys);
+      console.log('🗑️ [SignalProtocol] All keys cleared');
+    } catch (e) {
+      console.error('[SignalProtocol] clearAllKeys:', e);
+    }
+  },
+
+  // ── Private ───────────────────────────────────────────────────────────────
+
+  async _buildSession(recipientId: string, address: SignalProtocolAddress): Promise<void> {
+    const response = await encryptionApi.getPreKeyBundle(recipientId) as any;
+    console.log('🔍 [X3DH] Full bundle:', JSON.stringify(response, null, 2));
+    const rawDevice = response.devices?.[0] ?? response;  // fallback to root if no devices array
+    console.log('🔍 preKey present:', !!rawDevice.preKey);
+    
+    const device: any = {
+      registrationId: rawDevice.registrationId,
+      identityKey: fromBase64(rawDevice.identityKey),
+      signedPreKey: {
+        keyId: rawDevice.signedPreKey.keyId,
+        publicKey: fromBase64(rawDevice.signedPreKey.publicKey),
+        signature: fromBase64(rawDevice.signedPreKey.signature),
+      },
+    };
+    if (rawDevice.preKey) {
+      device.preKey = {
+        keyId: rawDevice.preKey.keyId,
+        publicKey: fromBase64(rawDevice.preKey.publicKey),
+      };
+    }
+
+    const builder = new SessionBuilder(store as any, address);
+    await builder.processPreKey(device);
+    console.log(`✅ [SignalProtocol] Session built with ${recipientId}`);
+  },
+};

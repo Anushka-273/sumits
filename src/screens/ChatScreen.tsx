@@ -271,7 +271,24 @@ const ChatScreen: React.FC = () => {
         // Reload fresh messages from backend after unblocking
         try {
           const messagesRes = await api.get(`/api/messages/${chatPartnerId}`);
-          const msgs = (messagesRes.data || []).map(normalizeDeleted);
+          const msgs = await Promise.all((messagesRes.data || []).map(async (m: any) => {
+            if (m.ciphertext && !m.text) {
+              if (String(m.senderId) === String(userId)) {
+                const stored = await AsyncStorage.getItem(`msg_${m._id}`);
+                m.text = stored || '[Sent encrypted]';
+              } else {
+                try {
+                  m.text = await SignalProtocol.decryptMessage(
+                    String(m.senderId), m.ciphertext, m.messageType || 'SignalMessage', m.senderDeviceId || 1
+                  );
+                } catch (e) {
+                  console.error('❌ DECRYPT FAILED:', e);
+                  m.text = '[Encrypted message]';
+                }
+              }
+            }
+            return normalizeDeleted(m);
+          }));
           setMessages(msgs);
           Alert.alert("Unblocked", "You unblocked this contact");
         } catch (err) {
@@ -292,45 +309,63 @@ const ChatScreen: React.FC = () => {
   useEffect(() => {
     if (!socket) return;
 
-    const onNew = (msg: MessageType) => {
+    const onNew = (msg: any) => {
       const relevant =
         (String(msg.senderId) === String(chatPartnerId) && String(msg.receiverId) === String(userId)) ||
         (String(msg.receiverId) === String(chatPartnerId) && String(msg.senderId) === String(userId));
 
       if (!relevant) return;
-
       if (msg._id && sentMessageIds.current.has(msg._id)) return;
 
-      setMessages((prev) => {
-        const exists = prev.some((m) => m._id === msg._id);
-        if (exists) return prev;
-
-        if (String(msg.receiverId) === String(userId)) {
-          const updatedMsg: MessageType = normalizeDeleted({ ...msg, status: "read" });
-
-          if (msg._id && msg.senderId) {
-            socket.emit("messageRead", { messageId: msg._id, senderId: msg.senderId });
-            api.put(`/api/messages/read/${msg._id}`).catch(() => { });
+      const processAndAdd = async () => {
+        // Decrypt if encrypted
+        if (msg.ciphertext && !msg.text && String(msg.senderId) !== String(userId)) {
+          try {
+            msg.text = await SignalProtocol.decryptMessage(
+              String(msg.senderId),
+              msg.ciphertext,
+              msg.messageType || 'SignalMessage',
+              msg.senderDeviceId || 1
+            );
+          } catch (e) {
+            console.error('❌ [onNew] DECRYPT FAILED:', e);
+            msg.text = '[Encrypted message]';
           }
-
-          if (msg.text && String(msg.senderId) !== String(userId)) {
-            pushService
-              .showLocalNotification(`New message from ${name}`, msg.text, {
-                chatId: chatPartnerId,
-                messageId: msg._id,
-                type: "message",
-              })
-              .catch(() => { });
-          }
-          return [...prev, updatedMsg];
         }
 
-        const fixed = normalizeDeleted(msg);
-        return [...prev, fixed];
-      });
+        setMessages((prev) => {
+          const exists = prev.some((m) => m._id === msg._id);
+          if (exists) return prev;
 
-      setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
-      setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 300);
+          if (String(msg.receiverId) === String(userId)) {
+            const updatedMsg: MessageType = normalizeDeleted({ ...msg, status: "read" });
+
+            if (msg._id && msg.senderId) {
+              socket.emit("messageRead", { messageId: msg._id, senderId: msg.senderId });
+              api.put(`/api/messages/read/${msg._id}`).catch(() => { });
+            }
+
+            if (msg.text && String(msg.senderId) !== String(userId)) {
+              pushService
+                .showLocalNotification(`New message from ${name}`, msg.text, {
+                  chatId: chatPartnerId,
+                  messageId: msg._id,
+                  type: "message",
+                })
+                .catch(() => { });
+            }
+            return [...prev, updatedMsg];
+          }
+
+          const fixed = normalizeDeleted(msg);
+          return [...prev, fixed];
+        });
+
+        setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
+        setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 300);
+      };
+
+      processAndAdd();
     };
 
     socket.on("newMessage", onNew);
@@ -426,7 +461,24 @@ const ChatScreen: React.FC = () => {
       // Try to load messages (will fail with 403 if blocked, but handle gracefully)
       try {
         const messagesRes = await api.get(`/api/messages/${chatPartnerId}`);
-        const msgs = (messagesRes.data || []).map(normalizeDeleted);
+        const msgs = await Promise.all((messagesRes.data || []).map(async (m: any) => {
+          if (m.ciphertext && !m.text) {
+            if (String(m.senderId) === String(userId)) {
+              const stored = await AsyncStorage.getItem(`msg_${m._id}`);
+              m.text = stored || '[Sent encrypted]';
+            } else {
+              try {
+                m.text = await SignalProtocol.decryptMessage(
+                  String(m.senderId), m.ciphertext, m.messageType || 'SignalMessage', m.senderDeviceId || 1
+                );
+              } catch (e) {
+                console.error('❌ DECRYPT FAILED:', e);
+                m.text = '[Encrypted message]';
+              }
+            }
+          }
+          return normalizeDeleted(m);
+        }));
         setMessages(msgs);
 
         // Load pinned message
@@ -1135,20 +1187,11 @@ const ChatScreen: React.FC = () => {
 
         // Determine display text
         let displayText = textToSend;
-        if (encryptedData) {
-          try {
-            displayText = await SignalProtocol.decryptMessage(
-              userId,
-              encryptedData.ciphertext,
-              encryptedData.messageType,
-              encryptedData.senderDeviceId
-            );
-          } catch {
-            displayText = textToSend;
-          }
-        }
 
         const firstMsg: MessageType = { ...responseData, text: displayText };
+        if (responseData._id && encryptedData) {
+          AsyncStorage.setItem(`msg_${responseData._id}`, displayText).catch(() => { });
+        }
         const msgWithStatus: MessageType = { ...firstMsg, status: "sent" };
 
         console.log("💾 [SEND] Adding message to UI");
@@ -1173,11 +1216,11 @@ const ChatScreen: React.FC = () => {
         if (socket && socket.connected) {
           socket.emit("sendMessage", encryptedData
             ? {
-                ...msgWithStatus,
-                text: undefined,
-                ciphertext: encryptedData.ciphertext,
-                messageType: encryptedData.messageType,
-              }
+              ...msgWithStatus,
+              text: undefined,
+              ciphertext: encryptedData.ciphertext,
+              messageType: encryptedData.messageType,
+            }
             : msgWithStatus
           );
           console.log("✅ [SEND] Socket emit successful");
@@ -1286,7 +1329,7 @@ const ChatScreen: React.FC = () => {
       console.log("🏁 [SEND] sendAll completed");
     }
   };
-  
+
   function isSameDay(d1: Date, d2: Date) {
     return d1.getFullYear() === d2.getFullYear() &&
       d1.getMonth() === d2.getMonth() &&
@@ -1316,75 +1359,75 @@ const ChatScreen: React.FC = () => {
     }
   }
 
-  useEffect(() => {
-    if (!socket) return;
+  // useEffect(() => {
+  //   if (!socket) return;
 
-    // 🔐 ENCRYPTED MESSAGE HANDLER
-    const handleNewMessage = async (encryptedMessage: any) => {
-      try {
-        console.log("📨 [SOCKET] New encrypted message received:", encryptedMessage);
+  //   // 🔐 ENCRYPTED MESSAGE HANDLER
+  //   const handleNewMessage = async (encryptedMessage: any) => {
+  //     try {
+  //       console.log("📨 [SOCKET] New encrypted message received:", encryptedMessage);
 
-        // Check if this is an encrypted message
-        if (encryptedMessage.ciphertext && encryptedMessage.messageType) {
-          console.log("🔓 [SOCKET] Decrypting message...");
+  //       // Check if this is an encrypted message
+  //       if (encryptedMessage.ciphertext && encryptedMessage.messageType) {
+  //         console.log("🔓 [SOCKET] Decrypting message...");
 
-          // Decrypt the message
-          const decryptedText = await SignalProtocol.decryptMessage(
-            encryptedMessage.senderId || encryptedMessage.sender?._id,
-            encryptedMessage.ciphertext,
-            encryptedMessage.messageType,
-            encryptedMessage.senderDeviceId || 1
-          );
+  //         // Decrypt the message
+  //         const decryptedText = await SignalProtocol.decryptMessage(
+  //           encryptedMessage.senderId || encryptedMessage.sender?._id,
+  //           encryptedMessage.ciphertext,
+  //           encryptedMessage.messageType,
+  //           encryptedMessage.senderDeviceId || 1
+  //         );
 
-          console.log("✅ [SOCKET] Message decrypted successfully");
+  //         console.log("✅ [SOCKET] Message decrypted successfully");
 
-          // Create message object with decrypted text
-          const decryptedMessage: MessageType = {
-            ...encryptedMessage,
-            text: decryptedText, // Replace with decrypted text
-            ciphertext: undefined, // Remove encrypted data from UI
-            messageType: undefined,
-          };
+  //         // Create message object with decrypted text
+  //         const decryptedMessage: MessageType = {
+  //           ...encryptedMessage,
+  //           text: decryptedText, // Replace with decrypted text
+  //           ciphertext: undefined, // Remove encrypted data from UI
+  //           messageType: undefined,
+  //         };
 
-          // Add to messages if not already present
-          setMessages((prev) => {
-            const exists = prev.some((m) => m._id === decryptedMessage._id);
-            if (exists) {
-              console.log("⚠️ [SOCKET] Message already exists");
-              return prev;
-            }
-            console.log("✅ [SOCKET] Adding decrypted message to UI");
-            return [...prev, decryptedMessage];
-          });
+  //         // Add to messages if not already present
+  //         setMessages((prev) => {
+  //           const exists = prev.some((m) => m._id === decryptedMessage._id);
+  //           if (exists) {
+  //             console.log("⚠️ [SOCKET] Message already exists");
+  //             return prev;
+  //           }
+  //           console.log("✅ [SOCKET] Adding decrypted message to UI");
+  //           return [...prev, decryptedMessage];
+  //         });
 
-          // Scroll to bottom
-          setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
-        } else {
-          // Handle non-encrypted messages (images, documents, etc.)
-          console.log("📎 [SOCKET] Non-text message received");
+  //         // Scroll to bottom
+  //         setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
+  //       } else {
+  //         // Handle non-encrypted messages (images, documents, etc.)
+  //         console.log("📎 [SOCKET] Non-text message received");
 
-          setMessages((prev) => {
-            const exists = prev.some((m) => m._id === encryptedMessage._id);
-            if (exists) return prev;
-            return [...prev, encryptedMessage];
-          });
+  //         setMessages((prev) => {
+  //           const exists = prev.some((m) => m._id === encryptedMessage._id);
+  //           if (exists) return prev;
+  //           return [...prev, encryptedMessage];
+  //         });
 
-          setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
-        }
-      } catch (error) {
-        console.error("❌ [SOCKET] Failed to decrypt incoming message:", error);
-        Alert.alert("Decryption Error", "Failed to decrypt message. It may be corrupted.");
-      }
-    };
+  //         setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
+  //       }
+  //     } catch (error) {
+  //       console.error("❌ [SOCKET] Failed to decrypt incoming message:", error);
+  //       Alert.alert("Decryption Error", "Failed to decrypt message. It may be corrupted.");
+  //     }
+  //   };
 
-    // Register the listener
-    socket.on("newMessage", handleNewMessage);
+  //   // Register the listener
+  //   socket.on("newMessage", handleNewMessage);
 
-    // Cleanup on unmount
-    return () => {
-      socket.off("newMessage", handleNewMessage);
-    };
-  }, [socket]); // Dependencies: socket
+  //   // Cleanup on unmount
+  //   return () => {
+  //     socket.off("newMessage", handleNewMessage);
+  //   };
+  // }, [socket]); // Dependencies: socket
 
 
   useEffect(() => {

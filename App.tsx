@@ -120,14 +120,14 @@ const App = () => {
   return (
   <Provider store={store}>
     <SafeAreaProvider>
-      <EncryptionProvider>  {/* ADD THIS */}
+      <EncryptionProvider>
         <SocketProvider>
           <NavigationContainer>
             <StatusBar barStyle="dark-content" backgroundColor="#ffffff" />
             <AppNavigator />
           </NavigationContainer>
         </SocketProvider>
-      </EncryptionProvider>  {/* ADD THIS */}
+      </EncryptionProvider> 
     </SafeAreaProvider>
   </Provider>
 );

@@ -53,6 +53,8 @@
     "readable-stream": "^4.7.0",
     "socket.io-client": "^4.8.1",
     "stream-browserify": "^3.0.0",
+    "text-encoding": "^0.7.0",
+    "text-encoding-polyfill": "^0.6.7",
     "util": "^0.12.5"
   },
   "devDependencies": {
