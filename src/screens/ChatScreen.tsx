@@ -21,6 +21,7 @@ import {
   KeyboardAvoidingView,
 } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AppState } from "react-native";
 import { SignalProtocol } from '../lib/encryption/SignalProtocol';
 import { useEncryption } from '../context/EncryptionContext';
 import { generateConversationId, sequenceManager } from '../lib/encryption/encryptionUtils';
@@ -32,7 +33,6 @@ import { api } from "../utils/api";
 import { COLORS } from "../constants/colors";
 import { useSocket } from "../context/SocketContext";
 import { ENV } from "../utils/env";
-import { pushService } from "../services/pushNotificationService";
 import RNFS from 'react-native-fs';
 import FileViewer from 'react-native-file-viewer';
 import Video from 'react-native-video';
@@ -116,7 +116,20 @@ const ChatScreen: React.FC = () => {
     }
   }, [initialSearch]);
 
-  const { socket, userId, emitTyping, emitDeleteForEveryone, } = useSocket();
+  const { socket, userId, emitTyping, emitDeleteForEveryone,setActiveChatId, } = useSocket();
+
+  useEffect(() => {
+  if (!chatPartnerId) return;
+
+  // Tell SocketContext which chat is currently open
+  setActiveChatId(String(chatPartnerId));
+
+  return () => {
+    // Clear when leaving this chat screen
+    setActiveChatId(null);
+  };
+}, [chatPartnerId]);
+
   const insets = useSafeAreaInsets();
   const flatListRef = useRef<FlatList<MessageType> | null>(null);
   const [pressLayout, setPressLayout] = useState<{
@@ -130,6 +143,7 @@ const ChatScreen: React.FC = () => {
   const { isEncryptionReady } = useEncryption();
   const [isInputAtTop, setIsInputAtTop] = useState(false);
   const textInputRef = useRef<TextInput>(null);
+  
 
   const [message, setMessage] = useState("");
   const [messages, setMessages] = useState<MessageType[]>([]);
@@ -174,35 +188,54 @@ const ChatScreen: React.FC = () => {
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
 
-  useEffect(() => {
-    if (!socket || !chatPartnerId) return;
+  
 
-    try {
+useEffect(() => {
+  if (!socket || !chatPartnerId || !userId) return;
+
+  const handleAppStateChange = (state: string) => {
+    if (!socket.connected) return;
+
+    if (state === "active") {
+      socket.emit("userActive", { userId });
       socket.emit("checkOnline", { userId: chatPartnerId });
-    } catch (e) { }
+    } else if (state === "background" || state === "inactive") {
+      socket.emit("userInactive", { userId });
+    }
+  };
 
-    const onOnline = (payload: any) => {
-      if (String(payload?.userId) === String(chatPartnerId)) setPartnerOnline(true);
-    };
-    const onOffline = (payload: any) => {
-      if (String(payload?.userId) === String(chatPartnerId)) setPartnerOnline(false);
-    };
-    const onOnlineStatus = (payload: any) => {
-      if (String(payload?.userId) === String(chatPartnerId)) {
-        setPartnerOnline(Boolean(payload?.online));
-      }
-    };
+  const appStateSubscription = AppState.addEventListener(
+    "change",
+    handleAppStateChange
+  );
 
-    socket.on("userOnline", onOnline);
-    socket.on("userOffline", onOffline);
-    socket.on("onlineStatus", onOnlineStatus);
+  // initial status
+  socket.emit("userActive", { userId });
+  socket.emit("checkOnline", { userId: chatPartnerId });
 
-    return () => {
-      socket.off("userOnline", onOnline);
-      socket.off("userOffline", onOffline);
-      socket.off("onlineStatus", onOnlineStatus);
-    };
-  }, [socket, chatPartnerId]);
+  socket.on("userOnline", ({ userId: id }) => {
+    if (String(id) === String(chatPartnerId)) setPartnerOnline(true);
+  });
+
+  socket.on("userOffline", ({ userId: id }) => {
+    if (String(id) === String(chatPartnerId)) setPartnerOnline(false);
+  });
+
+  socket.on("onlineStatus", ({ userId: id, online }) => {
+    if (String(id) === String(chatPartnerId)) {
+      setPartnerOnline(Boolean(online));
+    }
+  });
+
+  return () => {
+    appStateSubscription.remove();
+    socket.emit("userInactive", { userId });
+
+    socket.off("userOnline");
+    socket.off("userOffline");
+    socket.off("onlineStatus");
+  };
+}, [socket, chatPartnerId, userId]);
 
 
   // Mark messages as read when opening chat
@@ -236,9 +269,7 @@ const ChatScreen: React.FC = () => {
         api.put(`/api/messages/read/${msg._id}`).catch(() => { });
       }
     });
-  }, [socket, userId, chatPartnerId, messages.length]);
-
-  // Block/Unblock handlers
+}, [socket, userId, chatPartnerId, messages]);  // Block/Unblock handlers
   const handleBlockUser = async () => {
     try {
       setBlockLoading(true);
@@ -313,16 +344,7 @@ const ChatScreen: React.FC = () => {
             api.put(`/api/messages/read/${msg._id}`).catch(() => { });
           }
 
-          if (msg.text && String(msg.senderId) !== String(userId)) {
-            pushService
-              .showLocalNotification(`New message from ${name}`, msg.text, {
-                chatId: chatPartnerId,
-                messageId: msg._id,
-                type: "message",
-              })
-              .catch(() => { });
-          }
-          return [...prev, updatedMsg];
+                   return [...prev, updatedMsg];
         }
 
         const fixed = normalizeDeleted(msg);
@@ -351,14 +373,18 @@ const ChatScreen: React.FC = () => {
       );
     };
 
-    const onMessageReadAll = ({ readerId, chatPartnerId: partner }: any) => {
-      if (String(partner) !== String(userId)) return;
-      setMessages((prev) =>
-        prev.map((msg) =>
-          String(msg.senderId) === String(userId) ? { ...msg, status: "read" } : msg
-        )
-      );
-    };
+const onMessageReadAll = ({ readerId }: any) => {
+  // readerId = the user who read my messages
+  if (String(readerId) !== String(chatPartnerId)) return;
+
+  setMessages((prev) =>
+    prev.map((msg) =>
+      String(msg.senderId) === String(userId)
+        ? { ...msg, status: "read" }
+        : msg
+    )
+  );
+};
 
     socket.on("messageRead", onMessageRead);
     socket.on("messageReadAll", onMessageReadAll);
@@ -369,6 +395,25 @@ const ChatScreen: React.FC = () => {
     };
   }, [socket, userId]);
 
+  useEffect(() => {
+  if (!socket) return;
+
+const onDelivered = ({ messageId }: any) => {
+  setMessages(prev =>
+    prev.map(msg =>
+      msg._id === messageId
+        ? { ...msg, status: "delivered" }
+        : msg
+    )
+  );
+};
+
+  socket.on("messageDelivered", onDelivered);
+
+  return () => {
+    socket.off("messageDelivered", onDelivered);
+  };
+}, [socket]);
 
   // Socket: Typing indicators
   useEffect(() => {
@@ -1165,23 +1210,14 @@ const ChatScreen: React.FC = () => {
 
         if (msgWithStatus._id) sentMessageIds.current.add(msgWithStatus._id);
 
+
+
         setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
         setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 300);
 
         console.log("📡 [SEND] Emitting to socket");
 
-        if (socket && socket.connected) {
-          socket.emit("sendMessage", encryptedData
-            ? {
-                ...msgWithStatus,
-                text: undefined,
-                ciphertext: encryptedData.ciphertext,
-                messageType: encryptedData.messageType,
-              }
-            : msgWithStatus
-          );
-          console.log("✅ [SEND] Socket emit successful");
-        }
+        
       }
 
       // Send remaining images
@@ -1214,7 +1250,6 @@ const ChatScreen: React.FC = () => {
           if (imgMsgWithStatus._id) sentMessageIds.current.add(imgMsgWithStatus._id);
           setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
 
-          if (socket && socket.connected) socket.emit("sendMessage", imgMsgWithStatus);
         } catch (e) {
           console.error(`❌ [SEND] Image ${i + 1} upload failed:`, e);
         }
@@ -1255,7 +1290,6 @@ const ChatScreen: React.FC = () => {
           if (docMsgWithStatus._id) sentMessageIds.current.add(docMsgWithStatus._id);
           setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
 
-          if (socket && socket.connected) socket.emit("sendMessage", docMsgWithStatus);
         } catch (e) {
           console.error(`❌ [SEND] Document ${i + 1} upload failed:`, e);
         }
@@ -1315,76 +1349,6 @@ const ChatScreen: React.FC = () => {
       return "";
     }
   }
-
-  useEffect(() => {
-    if (!socket) return;
-
-    // 🔐 ENCRYPTED MESSAGE HANDLER
-    const handleNewMessage = async (encryptedMessage: any) => {
-      try {
-        console.log("📨 [SOCKET] New encrypted message received:", encryptedMessage);
-
-        // Check if this is an encrypted message
-        if (encryptedMessage.ciphertext && encryptedMessage.messageType) {
-          console.log("🔓 [SOCKET] Decrypting message...");
-
-          // Decrypt the message
-          const decryptedText = await SignalProtocol.decryptMessage(
-            encryptedMessage.senderId || encryptedMessage.sender?._id,
-            encryptedMessage.ciphertext,
-            encryptedMessage.messageType,
-            encryptedMessage.senderDeviceId || 1
-          );
-
-          console.log("✅ [SOCKET] Message decrypted successfully");
-
-          // Create message object with decrypted text
-          const decryptedMessage: MessageType = {
-            ...encryptedMessage,
-            text: decryptedText, // Replace with decrypted text
-            ciphertext: undefined, // Remove encrypted data from UI
-            messageType: undefined,
-          };
-
-          // Add to messages if not already present
-          setMessages((prev) => {
-            const exists = prev.some((m) => m._id === decryptedMessage._id);
-            if (exists) {
-              console.log("⚠️ [SOCKET] Message already exists");
-              return prev;
-            }
-            console.log("✅ [SOCKET] Adding decrypted message to UI");
-            return [...prev, decryptedMessage];
-          });
-
-          // Scroll to bottom
-          setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
-        } else {
-          // Handle non-encrypted messages (images, documents, etc.)
-          console.log("📎 [SOCKET] Non-text message received");
-
-          setMessages((prev) => {
-            const exists = prev.some((m) => m._id === encryptedMessage._id);
-            if (exists) return prev;
-            return [...prev, encryptedMessage];
-          });
-
-          setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
-        }
-      } catch (error) {
-        console.error("❌ [SOCKET] Failed to decrypt incoming message:", error);
-        Alert.alert("Decryption Error", "Failed to decrypt message. It may be corrupted.");
-      }
-    };
-
-    // Register the listener
-    socket.on("newMessage", handleNewMessage);
-
-    // Cleanup on unmount
-    return () => {
-      socket.off("newMessage", handleNewMessage);
-    };
-  }, [socket]); // Dependencies: socket
 
 
   useEffect(() => {

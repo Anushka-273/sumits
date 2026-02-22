@@ -16,7 +16,6 @@ import {
   Platform,
   SafeAreaView,
 } from "react-native";
-import { pushService } from "../services/pushNotificationService";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useNavigation } from "@react-navigation/native";
 import { COLORS } from "../constants/colors";
@@ -24,6 +23,7 @@ import { api } from "../utils/api";
 import { formatMessageTime } from "../utils/time";
 import SystemNavigationBar from "react-native-system-navigation-bar";
 import { useFocusEffect } from '@react-navigation/native';
+import { useSocket } from "../context/SocketContext";
 
 const brahmanLogo = require('../assets/brahman-logo.jpeg');
 const TAB_CONTACTS = "contacts";
@@ -31,7 +31,8 @@ const TAB_CHATS = "chats";
 
 const HomeScreen = () => {
   const navigation = useNavigation<any>();
-
+  const { socket } = useSocket();
+const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
   const [contacts, setContacts] = useState<any[]>([]);
   const [chats, setChats] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -51,16 +52,7 @@ const HomeScreen = () => {
   const [actionTarget, setActionTarget] = useState<any>(null);
   const [myId, setMyId] = useState("");
 
-  // Initialize push notifications for logged-in user
-  useEffect(() => {
-    const initPush = async () => {
-      const userId = await AsyncStorage.getItem("userId");
-      if (userId) {
-        await pushService.initialize(userId);
-      }
-    };
-    initPush();
-  }, []);
+
 
   // Configure Android navigation bar styling
   useEffect(() => {
@@ -154,6 +146,42 @@ const HomeScreen = () => {
       setLoading(false);
     }
   };
+
+useEffect(() => {
+  if (!socket || !myId) return;
+
+  const onNewMessage = (msg: any) => {
+    const isForMe = String(msg.receiverId) === String(myId);
+    if (!isForMe) return;
+
+    const senderId = String(msg.senderId);
+
+    // ✅ increase unread count
+    setUnreadCounts(prev => ({
+      ...prev,
+      [senderId]: (prev[senderId] || 0) + 1,
+    }));
+
+    // ✅ update preview text instantly
+    setChats(prev =>
+      prev.map(chat =>
+        String(chat._id) === senderId
+          ? {
+              ...chat,
+              lastMessage: msg,
+              lastMessageAt: msg.createdAt,
+            }
+          : chat
+      )
+    );
+  };
+
+  socket.on("newMessage", onNewMessage);
+
+  return () => {
+    socket.off("newMessage", onNewMessage);
+  };
+}, [socket, myId]);
 
   // Load current user's ID from storage
   useEffect(() => {
@@ -281,9 +309,9 @@ const HomeScreen = () => {
         else if (msg.status === "read") lastText = "Message seen";
       } else {
         if (msg.status !== "read") {
-          lastText = "Sent a message";
-          isUnread = true;
-        } else {
+  lastText = msg.text || (msg.image ? "📷 Image" : "📎 Document");
+  isUnread = true;
+} else {
           lastText = msg.text || (msg.image ? "📷 Image" : "Message");
         }
       }
@@ -298,13 +326,18 @@ const HomeScreen = () => {
     return (
       <TouchableOpacity
         style={styles.igRow}
-        onPress={() =>
-          navigation.navigate("Chat", {
-            userId: item._id,
-            name: item.fullName,
-            profilePic: item.profilePic,
-          })
-        }
+        onPress={() => {
+  setUnreadCounts(prev => ({
+    ...prev,
+    [String(item._id)]: 0,
+  }));
+
+  navigation.navigate("Chat", {
+    userId: item._id,
+    name: item.fullName,
+    profilePic: item.profilePic,
+  });
+}}
         onLongPress={() => openActionMenu(item)}
       >
         <Image
@@ -333,11 +366,15 @@ const HomeScreen = () => {
           </Text>
         </View>
 
-        {isUnread ? (
-          <View style={styles.igUnreadDot} />
-        ) : isPinned ? (
-          <Text style={styles.igPin}>📌</Text>
-        ) : null}
+        {unreadCounts[String(item._id)] > 0 ? (
+  <View style={styles.unreadBadge}>
+    <Text style={styles.unreadBadgeText}>
+      {unreadCounts[String(item._id)]}
+    </Text>
+  </View>
+) : isPinned ? (
+  <Text style={styles.igPin}>📌</Text>
+) : null}
       </TouchableOpacity>
     );
   };
@@ -1155,10 +1192,25 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.primary,
     marginLeft: 10,
   },
-  igPin: {
-    fontSize: 14,
-    marginLeft: 8,
-  },
+unreadBadge: {
+  backgroundColor: COLORS.primary,
+  borderRadius: 12,
+  minWidth: 22,
+  height: 22,
+  justifyContent: "center",
+  alignItems: "center",
+  marginLeft: 10,
+},
+
+unreadBadgeText: {
+  color: "#FFFFFF",
+  fontSize: 12,
+  fontWeight: "700",
+},
+igPin: {
+  fontSize: 14,
+  marginLeft: 8,
+},
 });
 
 const tabsStyles = StyleSheet.create({

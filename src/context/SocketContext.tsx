@@ -2,34 +2,49 @@ import React, { createContext, useContext, useEffect, useState, useRef } from "r
 import io, { Socket } from "socket.io-client";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { ENV } from "../utils/env";
+import { pushService } from "../services/pushNotificationService";
+
+/** 🔑 GLOBAL ACTIVE CHAT TRACKER */
+let activeChatId: string | null = null;
 
 interface ISocketContext {
   socket: Socket | null;
   userId: string | null;
+
+  setActiveChatId: (chatId: string | null) => void;
+
   emitTyping: (toUserId: string, isTyping: boolean) => void;
   emitMessageRead: (messageId: string, senderId: string) => void;
   emitReadAllMessages: (chatPartnerId: string) => void;
   emitDeleteForEveryone: (messageId: string, toUserId: string) => void;
   emitReactToMessage: (messageId: string, emoji: string, toUserId: string) => void;
-
 }
 
 const SocketContext = createContext<ISocketContext>({
   socket: null,
   userId: null,
-  emitTyping: () => { },
-  emitMessageRead: () => { },
-  emitReadAllMessages: () => { },
-  emitDeleteForEveryone: () => { },
-  emitReactToMessage: () => { },
 
+  setActiveChatId: () => {},
+
+  emitTyping: () => {},
+  emitMessageRead: () => {},
+  emitReadAllMessages: () => {},
+  emitDeleteForEveryone: () => {},
+  emitReactToMessage: () => {},
 });
 
 export const SocketProvider = ({ children }: { children: React.ReactNode }) => {
   const [socket, setSocket] = useState<Socket | null>(null);
   const [userId, setUserId] = useState<string | null>(null);
+
   const previousUserIdRef = useRef<string | null>(null);
   const socketRef = useRef<Socket | null>(null);
+
+  /** ✅ ACTIVE CHAT SETTER (FIXED & EXPOSED) */
+  const setActiveChatId = (chatId: string | null) => {
+    activeChatId = chatId;
+    console.log("🧭 Active chat set to:", chatId);
+  };
 
   useEffect(() => {
     let mounted = true;
@@ -41,10 +56,7 @@ export const SocketProvider = ({ children }: { children: React.ReactNode }) => {
         const uid = await AsyncStorage.getItem("userId");
 
         if (!token || !uid) {
-          console.log("❌ No token/userId found — skipping socket connect");
-
           if (socketRef.current) {
-            console.log("🔌 Disconnecting socket due to missing credentials");
             socketRef.current.disconnect();
             socketRef.current = null;
             setSocket(null);
@@ -57,33 +69,16 @@ export const SocketProvider = ({ children }: { children: React.ReactNode }) => {
         if (!mounted) return;
 
         if (previousUserIdRef.current && previousUserIdRef.current !== uid) {
-          console.log("🔄 USER CHANGED! Old:", previousUserIdRef.current, "New:", uid);
-          console.log("🔌 Disconnecting old socket connection...");
-
-          if (socketRef.current) {
-            try {
-              socketRef.current.disconnect();
-              socketRef.current = null;
-              setSocket(null);
-            } catch (e) {
-              console.log("Error disconnecting old socket:", e);
-            }
-          }
+          socketRef.current?.disconnect();
+          socketRef.current = null;
+          setSocket(null);
         }
 
-        // Update userId
         setUserId(uid);
         previousUserIdRef.current = uid;
 
-        // If socket already exists for this user, don't reconnect
-        if (socketRef.current?.connected && previousUserIdRef.current === uid) {
-          console.log("✅ Socket already connected for this user");
-          return;
-        }
+        if (socketRef.current?.connected) return;
 
-        console.log("🔌 Creating new socket connection for userId:", uid);
-
-        // Create new socket
         const newSocket = io(ENV.API_URL, {
           transports: ["websocket"],
           auth: { token },
@@ -94,9 +89,13 @@ export const SocketProvider = ({ children }: { children: React.ReactNode }) => {
         });
 
         newSocket.on("connect", () => {
-          console.log("🟢 SOCKET CONNECTED", newSocket?.id, "for user:", uid);
-          newSocket.emit("join", { userId: uid });
-        });
+  console.log("🟢 SOCKET CONNECTED", newSocket.id);
+
+  newSocket.emit("join", { userId: uid });
+
+  // ✅ Tell backend user is online
+  newSocket.emit("userOnline", { userId: uid });
+});
 
         newSocket.on("disconnect", (reason) => {
           console.log("🔴 SOCKET DISCONNECTED", reason);
@@ -106,10 +105,51 @@ export const SocketProvider = ({ children }: { children: React.ReactNode }) => {
           console.log("❌ SOCKET CONNECT ERROR", err?.message || err);
         });
 
-        // Store socket instance
+        /** 🔔 MESSAGE HANDLER (FIXED) */
+newSocket.on("newMessage", (msg: any) => {
+  const isForMe = String(msg.receiverId) === String(uid);
+  if (!isForMe) return;
+
+  // Emit delivered immediately
+  if (msg._id && msg.senderId) {
+    newSocket.emit("messageDelivered", {
+      messageId: msg._id,
+      senderId: msg.senderId,
+    });
+  }
+
+  // ✅ NEW: If chat is open, emit READ immediately
+  if (activeChatId === String(msg.senderId)) {
+    if (msg._id) {
+      newSocket.emit("messageRead", {
+        messageId: msg._id,
+        senderId: msg.senderId,
+      });
+    }
+    console.log("🔕 Chat open, skipping notification");
+    return;
+  }
+
+          /** 🚫 CHAT OPEN → DO NOT SHOW NOTIFICATION */
+          if (activeChatId === String(msg.senderId)) {
+            console.log("🔕 Chat open, skipping notification");
+            return;
+          }
+
+          let body = "You received a message";
+          if (msg.text) body = msg.text;
+          else if (msg.image) body = "📷 Photo";
+          else if (msg.document) body = "📎 Document";
+
+          pushService.showLocalNotification("New message", body, {
+            chatId: msg.senderId,
+            messageId: msg._id,
+            type: msg.text ? "text" : msg.image ? "image" : "document",
+          }).catch(() => {});
+        });
+
         socketRef.current = newSocket;
         setSocket(newSocket);
-
       } catch (err) {
         console.log("❌ SOCKET INIT ERROR:", err);
       }
@@ -118,90 +158,48 @@ export const SocketProvider = ({ children }: { children: React.ReactNode }) => {
     initSocket();
 
     checkInterval = setInterval(async () => {
-      try {
-        const currentUid = await AsyncStorage.getItem("userId");
-
-        // If userId in storage differs from our state, reinitialize
-        if (currentUid !== previousUserIdRef.current) {
-          console.log("📱 Detected userId change via polling");
-          initSocket();
-        }
-      } catch (e) {
-        console.log("Error checking userId:", e);
+      const currentUid = await AsyncStorage.getItem("userId");
+      if (currentUid !== previousUserIdRef.current) {
+        initSocket();
       }
     }, 2000);
 
-    // CLEANUP FUNCTION
     return () => {
-      mounted = false;
+  mounted = false;
+  checkInterval && clearInterval(checkInterval);
 
-      if (checkInterval) {
-        clearInterval(checkInterval);
-      }
+  if (socketRef.current?.connected && previousUserIdRef.current) {
+    socketRef.current.emit("userOffline", {
+      userId: previousUserIdRef.current,
+    });
+  }
 
-      if (socketRef.current) {
-        try {
-          console.log("🧹 Cleaning up socket connection");
-          socketRef.current.disconnect();
-          socketRef.current = null;
-        } catch (e) {
-          console.log("Error during socket cleanup:", e);
-        }
-      }
+  socketRef.current?.disconnect();
+  socketRef.current = null;
+  setSocket(null);
+  setUserId(null);
+};
 
-      setSocket(null);
-      setUserId(null);
-    };
   }, []);
 
-  const emitReactToMessage = (
-    messageId: string,
-    emoji: string,
-    toUserId: string
-  ) => {
-    if (!socket || !socket.connected) return;
-
-    socket.emit("reactMessage", {
-      messageId,
-      emoji,
-      to: toUserId,
-    });
-  };
-
-  // typing helper
+  /** ✅ EMITTERS (UNCHANGED) */
   const emitTyping = (toUserId: string, isTyping: boolean) => {
-    if (!socket || !socket.connected) {
-      console.log("⚠️ Cannot emit typing - socket not connected");
-      return;
-    }
+    if (!socket?.connected) return;
     socket.emit(isTyping ? "typing" : "stopTyping", { to: toUserId });
   };
 
-  // mark single message as read
   const emitMessageRead = (messageId: string, senderId: string) => {
-    if (!socket || !socket.connected) {
-      console.log("⚠️ Cannot emit messageRead - socket not connected");
-      return;
-    }
+    if (!socket?.connected) return;
     socket.emit("messageRead", { messageId, senderId });
   };
 
-  // mark all messages as read for a chat
   const emitReadAllMessages = (chatPartnerId: string) => {
-    if (!socket || !socket.connected) {
-      console.log("⚠️ Cannot emit readMessages - socket not connected");
-      return;
-    }
+    if (!socket?.connected) return;
     socket.emit("readMessages", { chatPartnerId });
   };
 
-  // delete message for everyone
   const emitDeleteForEveryone = (messageId: string, toUserId: string) => {
-    if (!socket || !socket.connected) {
-      console.log("⚠️ Cannot emit delete - socket not connected");
-      return;
-    }
-
+    if (!socket?.connected) return;
     socket.emit("deleteMessageForEveryone", {
       messageId,
       deleteType: "forEveryone",
@@ -209,19 +207,29 @@ export const SocketProvider = ({ children }: { children: React.ReactNode }) => {
     });
   };
 
-  return (
-    <SocketContext.Provider value={{
-      socket,
-      userId,
-      emitTyping,
-      emitMessageRead,
-      emitReadAllMessages,
-      emitDeleteForEveryone,
-      emitReactToMessage,
+  const emitReactToMessage = (messageId: string, emoji: string, toUserId: string) => {
+    if (!socket?.connected) return;
+    socket.emit("reactMessage", { messageId, emoji, to: toUserId });
+  };
 
-    }}>
+  return (
+    <SocketContext.Provider
+      value={{
+        socket,
+        userId,
+
+        setActiveChatId, // ✅ FIXED
+
+        emitTyping,
+        emitMessageRead,
+        emitReadAllMessages,
+        emitDeleteForEveryone,
+        emitReactToMessage,
+      }}
+    >
       {children}
     </SocketContext.Provider>
   );
 };
+
 export const useSocket = () => useContext(SocketContext);
