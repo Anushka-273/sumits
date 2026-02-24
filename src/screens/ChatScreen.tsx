@@ -21,10 +21,6 @@ import {
   KeyboardAvoidingView,
 } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { SignalProtocol } from '../lib/encryption/SignalProtocol';
-import { useEncryption } from '../context/EncryptionContext';
-import { generateConversationId, sequenceManager } from '../lib/encryption/encryptionUtils';
-import SystemNavigationBar from 'react-native-system-navigation-bar';
 import { useRoute, useNavigation } from "@react-navigation/native";
 import { launchImageLibrary } from "react-native-image-picker";
 import { pick, types } from "@react-native-documents/picker";
@@ -32,16 +28,21 @@ import { api } from "../utils/api";
 import { COLORS } from "../constants/colors";
 import { useSocket } from "../context/SocketContext";
 import { ENV } from "../utils/env";
-import { pushService } from "../services/pushNotificationService";
 import RNFS from 'react-native-fs';
 import FileViewer from 'react-native-file-viewer';
 import Video from 'react-native-video';
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import Clipboard from "@react-native-clipboard/clipboard";
-import { deleteMessageForMe, deleteMessageForEveryone, } from "../utils/api";
-import { clearChatApi } from "../utils/api";
+import { deleteMessageForMe, deleteMessageForEveryone, clearChatApi } from "../utils/api";
 import { Animated } from "react-native";
+import { SignalStore } from "../crypto/signalStore";
+import { EncryptionService } from "../crypto/encryptionService";
+import { KeyManager } from "../crypto/keyManager";
 
+// 🔐 Signal singletons (ONLY for sending)
+const signalStore = new SignalStore();
+const encryptionService = new EncryptionService(signalStore);
+const keyManager = new KeyManager(signalStore);
 
 const normalizeDeleted = (m: any) => {
   const isDeleted =
@@ -75,8 +76,6 @@ type MessageType = {
     userId: string;
     emoji: string;
   }[];
-
-
 };
 
 type SelectedImage = {
@@ -104,6 +103,7 @@ const ChatScreen: React.FC = () => {
   const route = useRoute<any>();
   const navigation = useNavigation<any>();
   const { userId: chatPartnerId, name, profilePic, initialSearch } = route.params || {};
+  
   useEffect(() => {
     navigation.setOptions({ headerShown: false });
   }, [navigation]);
@@ -116,7 +116,7 @@ const ChatScreen: React.FC = () => {
     }
   }, [initialSearch]);
 
-  const { socket, userId, emitTyping, emitDeleteForEveryone, } = useSocket();
+  const { socket, userId, emitTyping, emitDeleteForEveryone, setActiveChatId } = useSocket();
   const insets = useSafeAreaInsets();
   const flatListRef = useRef<FlatList<MessageType> | null>(null);
   const [pressLayout, setPressLayout] = useState<{
@@ -127,7 +127,6 @@ const ChatScreen: React.FC = () => {
   } | null>(null);
 
   const scaleAnim = useRef(new Animated.Value(1)).current;
-  const { isEncryptionReady } = useEncryption();
   const [isInputAtTop, setIsInputAtTop] = useState(false);
   const textInputRef = useRef<TextInput>(null);
 
@@ -152,8 +151,6 @@ const ChatScreen: React.FC = () => {
 
   const [menuVisible, setMenuVisible] = useState(false);
   const [showAttachmentModal, setShowAttachmentModal] = useState(false);
-  const [reactionBarVisible, setReactionBarVisible] = useState(false);
-
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searching, setSearching] = useState(false);
@@ -173,6 +170,22 @@ const ChatScreen: React.FC = () => {
   const PIN_STORAGE_KEY = (chatId: string) => `pinned:${chatId}`;
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
+
+  // 🔐 Crypto ready state (ONLY for sending)
+  const [cryptoReady, setCryptoReady] = useState(false);
+
+  // 🔐 Initialize encryption (ONCE)
+  useEffect(() => {
+    let mounted = true;
+
+    keyManager.initialize().then(() => {
+      if (mounted) setCryptoReady(true);
+    });
+
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!socket || !chatPartnerId) return;
@@ -204,10 +217,11 @@ const ChatScreen: React.FC = () => {
     };
   }, [socket, chatPartnerId]);
 
-
-  // Mark messages as read when opening chat
+  // Mark messages as read
   useEffect(() => {
     if (!socket || !userId || !chatPartnerId) return;
+    
+    setActiveChatId(chatPartnerId);
 
     const unread = messages.filter(
       (msg) =>
@@ -218,7 +232,6 @@ const ChatScreen: React.FC = () => {
 
     if (unread.length === 0) return;
 
-    // Update local state
     setMessages((prev) =>
       prev.map((msg) =>
         String(msg.senderId) === String(chatPartnerId) && msg.status !== "read"
@@ -227,85 +240,20 @@ const ChatScreen: React.FC = () => {
       )
     );
 
-    // Emit to socket
     socket.emit("readMessages", { chatPartnerId });
 
-    // Update backend
     unread.forEach((msg) => {
       if (msg._id) {
         api.put(`/api/messages/read/${msg._id}`).catch(() => { });
       }
     });
-  }, [socket, userId, chatPartnerId, messages.length]);
 
-  // Block/Unblock handlers
-  const handleBlockUser = async () => {
-    try {
-      setBlockLoading(true);
-      const response = await api.post(`/api/users/block/${chatPartnerId}`);
-      if (response.status === 200) {
-        setIsBlocked(true);
-        setShowBlockModal(false);
-        // DON'T clear messages - keep them visible in the UI
-        // The messages array already has the chat history loaded
-        Alert.alert("Blocked", "You blocked this contact");
-      } else throw new Error("Block failed");
-    } catch (error: any) {
-      console.error("Block error:", error);
-      if (error.response?.status === 404) Alert.alert("Error", "User not found");
-      else if (error.response?.status === 400) Alert.alert("Error", error.response.data?.message || "Cannot block user");
-      else Alert.alert("Error", "Failed to block user");
-    } finally {
-      setBlockLoading(false);
-    }
-  };
+    return () => {
+      setActiveChatId(null);
+    };
+  }, [socket, userId, chatPartnerId, messages.length, setActiveChatId]);
 
-  const handleUnblockUser = async () => {
-    try {
-      setBlockLoading(true);
-      const response = await api.post(`/api/users/unblock/${chatPartnerId}`);
-      if (response.status === 200) {
-        setIsBlocked(false);
-        setIsBlockedByThem(false);
-
-        // Reload fresh messages from backend after unblocking
-        try {
-          const messagesRes = await api.get(`/api/messages/${chatPartnerId}`);
-          const msgs = await Promise.all((messagesRes.data || []).map(async (m: any) => {
-            if (m.ciphertext && !m.text) {
-              if (String(m.senderId) === String(userId)) {
-                const stored = await AsyncStorage.getItem(`msg_${m._id}`);
-                m.text = stored || '[Sent encrypted]';
-              } else {
-                try {
-                  m.text = await SignalProtocol.decryptMessage(
-                    String(m.senderId), m.ciphertext, m.messageType || 'SignalMessage', m.senderDeviceId || 1
-                  );
-                } catch (e) {
-                  console.error('❌ DECRYPT FAILED:', e);
-                  m.text = '[Encrypted message]';
-                }
-              }
-            }
-            return normalizeDeleted(m);
-          }));
-          setMessages(msgs);
-          Alert.alert("Unblocked", "You unblocked this contact");
-        } catch (err) {
-          console.warn("Failed to reload messages after unblock:", err);
-          Alert.alert("Unblocked", "You unblocked this contact");
-        }
-      } else throw new Error("Unblock failed");
-    } catch (error: any) {
-      console.error("Unblock error:", error);
-      if (error.response?.status === 404) Alert.alert("Error", "User not found");
-      else Alert.alert("Error", "Failed to unblock user");
-    } finally {
-      setBlockLoading(false);
-    }
-  };
-
-  // Socket: New messages
+  // Socket: New messages (SocketContext handles decryption, we just receive plaintext)
   useEffect(() => {
     if (!socket) return;
 
@@ -317,62 +265,27 @@ const ChatScreen: React.FC = () => {
       if (!relevant) return;
       if (msg._id && sentMessageIds.current.has(msg._id)) return;
 
-      const processAndAdd = async () => {
-        // Decrypt if encrypted
-        if (msg.ciphertext && !msg.text && String(msg.senderId) !== String(userId)) {
-          try {
-            msg.text = await SignalProtocol.decryptMessage(
-              String(msg.senderId),
-              msg.ciphertext,
-              msg.messageType || 'SignalMessage',
-              msg.senderDeviceId || 1
-            );
-          } catch (e) {
-            console.error('❌ [onNew] DECRYPT FAILED:', e);
-            msg.text = '[Encrypted message]';
-          }
+      setMessages((prev) => {
+        const exists = prev.some((m) => m._id === msg._id);
+        if (exists) return prev;
+
+        if (String(msg.receiverId) === String(userId)) {
+          const updatedMsg: MessageType = normalizeDeleted({ ...msg, status: "read" });
+          return [...prev, updatedMsg];
         }
 
-        setMessages((prev) => {
-          const exists = prev.some((m) => m._id === msg._id);
-          if (exists) return prev;
+        const fixed = normalizeDeleted(msg);
+        return [...prev, fixed];
+      });
 
-          if (String(msg.receiverId) === String(userId)) {
-            const updatedMsg: MessageType = normalizeDeleted({ ...msg, status: "read" });
-
-            if (msg._id && msg.senderId) {
-              socket.emit("messageRead", { messageId: msg._id, senderId: msg.senderId });
-              api.put(`/api/messages/read/${msg._id}`).catch(() => { });
-            }
-
-            if (msg.text && String(msg.senderId) !== String(userId)) {
-              pushService
-                .showLocalNotification(`New message from ${name}`, msg.text, {
-                  chatId: chatPartnerId,
-                  messageId: msg._id,
-                  type: "message",
-                })
-                .catch(() => { });
-            }
-            return [...prev, updatedMsg];
-          }
-
-          const fixed = normalizeDeleted(msg);
-          return [...prev, fixed];
-        });
-
-        setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
-        setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 300);
-      };
-
-      processAndAdd();
+      setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
     };
 
     socket.on("newMessage", onNew);
     return () => {
       socket.off("newMessage", onNew);
     };
-  }, [socket, chatPartnerId, userId, name]);
+  }, [socket, chatPartnerId, userId]);
 
   // Socket: Message read receipts
   useEffect(() => {
@@ -404,7 +317,6 @@ const ChatScreen: React.FC = () => {
     };
   }, [socket, userId]);
 
-
   // Socket: Typing indicators
   useEffect(() => {
     if (!socket) return;
@@ -432,7 +344,6 @@ const ChatScreen: React.FC = () => {
 
   useEffect(() => {
     if (userId) {
-      console.log("User changed, refreshing view for userId:", userId);
       setMessages([]);
       setFilteredMessages(null);
       setPinnedMessage(null);
@@ -446,7 +357,6 @@ const ChatScreen: React.FC = () => {
   useEffect(() => {
     let mounted = true;
     const load = async () => {
-      // First, check our block status
       let isBlockedLocal = false;
       try {
         const blockedRes = await api.get(`/api/users/blocked`);
@@ -454,34 +364,15 @@ const ChatScreen: React.FC = () => {
         isBlockedLocal = blockedUsers.some((user: any) => user._id === chatPartnerId);
         setIsBlocked(isBlockedLocal);
       } catch (blockError) {
-        console.warn("Block check error:", blockError);
         setIsBlocked(false);
       }
 
-      // Try to load messages (will fail with 403 if blocked, but handle gracefully)
       try {
         const messagesRes = await api.get(`/api/messages/${chatPartnerId}`);
-        const msgs = await Promise.all((messagesRes.data || []).map(async (m: any) => {
-          if (m.ciphertext && !m.text) {
-            if (String(m.senderId) === String(userId)) {
-              const stored = await AsyncStorage.getItem(`msg_${m._id}`);
-              m.text = stored || '[Sent encrypted]';
-            } else {
-              try {
-                m.text = await SignalProtocol.decryptMessage(
-                  String(m.senderId), m.ciphertext, m.messageType || 'SignalMessage', m.senderDeviceId || 1
-                );
-              } catch (e) {
-                console.error('❌ DECRYPT FAILED:', e);
-                m.text = '[Encrypted message]';
-              }
-            }
-          }
-          return normalizeDeleted(m);
-        }));
+        const msgs = (messagesRes.data || []).map((m: any) => normalizeDeleted(m));
+        
         setMessages(msgs);
 
-        // Load pinned message
         try {
           const pinnedId = await AsyncStorage.getItem(PIN_STORAGE_KEY(chatPartnerId));
           if (pinnedId) {
@@ -502,25 +393,15 @@ const ChatScreen: React.FC = () => {
       } catch (err: any) {
         if (mounted) {
           if (err.response?.status === 403) {
-            // 403 means blocked - but don't show error, just keep current messages
-            // If messages array is already empty, keep it empty
-            // If messages exist from before, they stay visible
             const errorMsg = err.response?.data?.message || '';
             if (errorMsg.includes('blocked')) {
-              // Check if we blocked them or they blocked us
               if (isBlockedLocal) {
-                // We blocked them - keep any existing messages visible
-                // Don't clear messages array
+                // We blocked them
               } else {
-                // They blocked us - clear messages
                 setIsBlockedByThem(true);
                 setMessages([]);
               }
             }
-          } else if (err.response?.status === 404) {
-            console.warn("Chat not found");
-          } else {
-            console.warn("Cannot load messages:", err.message);
           }
         }
       } finally {
@@ -538,15 +419,16 @@ const ChatScreen: React.FC = () => {
     };
   }, [chatPartnerId, userId]);
 
+  // Profile picture fetch
   useEffect(() => {
     const fetchPartnerProfile = async () => {
       if (!chatPartnerId) return;
 
       try {
-        const response = await api.get(`/api/users/${chatPartnerId}`);
-
-        if (response.data && response.data.profilePic) {
-          const pic = response.data.profilePic.replace('http://localhost:3000', 'http://139.59.87.161:3000');
+        const response = await api.get(`/api/profile/user/${chatPartnerId}`);
+        
+        if (response.data && response.data.profile) {
+          const pic = response.data.profile.profilePic?.replace('http://localhost:3000', 'http://139.59.87.161:3000');
           setPartnerProfilePic(pic);
         }
       } catch (error) {
@@ -559,89 +441,7 @@ const ChatScreen: React.FC = () => {
     }
   }, [chatPartnerId, partnerProfilePic]);
 
-  useEffect(() => {
-    if (!socket) {
-      console.warn("⚠️ [SOCKET] Socket is not initialized");
-      return;
-    }
-
-    const onConnect = () => {
-      console.log("✅ [SOCKET] Connected to server");
-    };
-
-    const onDisconnect = (reason: string) => {
-      console.warn("❌ [SOCKET] Disconnected:", reason);
-      if (reason === 'io server disconnect') {
-        // Server disconnected, try to reconnect
-        socket.connect();
-      }
-    };
-
-    const onConnectError = (error: any) => {
-      console.error("❌ [SOCKET] Connection error:", error);
-    };
-
-    const onReconnect = (attemptNumber: number) => {
-      console.log("🔄 [SOCKET] Reconnected after", attemptNumber, "attempts");
-    };
-
-    const onReconnectAttempt = (attemptNumber: number) => {
-      console.log("🔄 [SOCKET] Reconnection attempt", attemptNumber);
-    };
-
-    socket.on("connect", onConnect);
-    socket.on("disconnect", onDisconnect);
-    socket.on("connect_error", onConnectError);
-    socket.on("reconnect", onReconnect);
-    socket.on("reconnect_attempt", onReconnectAttempt);
-
-    // Log current connection status
-    console.log("📊 [SOCKET] Initial status:", {
-      connected: socket.connected,
-      id: socket.id,
-    });
-
-    return () => {
-      socket.off("connect", onConnect);
-      socket.off("disconnect", onDisconnect);
-      socket.off("connect_error", onConnectError);
-      socket.off("reconnect", onReconnect);
-      socket.off("reconnect_attempt", onReconnectAttempt);
-    };
-  }, [socket]);
-
-  useEffect(() => {
-    const showSubscription = Keyboard.addListener(
-      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow',
-      (e) => {
-        const keyboardHeight = e.endCoordinates.height;
-        setKeyboardHeight(keyboardHeight);
-        setIsKeyboardVisible(true);
-
-        // Scroll to bottom when keyboard appears
-        setTimeout(() => {
-          flatListRef.current?.scrollToEnd({ animated: true });
-        }, 100);
-      }
-    );
-
-    const hideSubscription = Keyboard.addListener(
-      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide',
-      () => {
-        setKeyboardHeight(0);
-        setIsKeyboardVisible(false);
-
-        setIsInputAtTop(false);
-      }
-    );
-
-    return () => {
-      showSubscription.remove();
-      hideSubscription.remove();
-    };
-  }, []);
-
-  // Socket: Delete for everyone (real-time)
+  // Socket: Delete for everyone
   useEffect(() => {
     if (!socket) return;
 
@@ -657,47 +457,88 @@ const ChatScreen: React.FC = () => {
       );
     };
 
-
     socket.on("messageDeletedForEveryone", onDeletedForEveryone);
     return () => {
       socket.off("messageDeletedForEveryone", onDeletedForEveryone);
     };
   }, [socket]);
 
-
-  // Helper functions
-  const scrollToBottom = () => {
-    setTimeout(() => {
-      flatListRef.current?.scrollToEnd({ animated: true });
-    }, 150);
-  };
-
-  const pushMessage = (newMsg: MessageType) => {
-    // Don't add to sentMessageIds for temporary messages
-    if (newMsg._id && !newMsg._id.startsWith('temp-')) {
-      sentMessageIds.current.add(newMsg._id);
+  // Block/Unblock Handlers
+  const handleBlockUser = async () => {
+    try {
+      setBlockLoading(true);
+      const response = await api.post(`/api/users/block/${chatPartnerId}`);
+      if (response.status === 200) {
+        setIsBlocked(true);
+        setShowBlockModal(false);
+        Alert.alert("Blocked", "You blocked this contact");
+      } else throw new Error("Block failed");
+    } catch (error: any) {
+      console.error("Block error:", error);
+      if (error.response?.status === 404) Alert.alert("Error", "User not found");
+      else if (error.response?.status === 400) Alert.alert("Error", error.response.data?.message || "Cannot block user");
+      else Alert.alert("Error", "Failed to block user");
+    } finally {
+      setBlockLoading(false);
     }
-
-    setMessages((prev) => {
-      const exists = prev.some((m) => m._id === newMsg._id);
-      if (exists) return prev;
-      return [...prev, newMsg];
-    });
-
-    // Auto-scroll after adding message
-    setTimeout(() => {
-      flatListRef.current?.scrollToEnd({ animated: true });
-    }, 100);
-
-    (async () => {
-      try {
-        const pinnedId = await AsyncStorage.getItem(PIN_STORAGE_KEY(chatPartnerId));
-        if (pinnedId && newMsg._id && String(newMsg._id) === String(pinnedId)) {
-          setPinnedMessage(newMsg);
-        }
-      } catch (e) { }
-    })();
   };
+
+  const handleUnblockUser = async () => {
+    try {
+      setBlockLoading(true);
+      const response = await api.post(`/api/users/unblock/${chatPartnerId}`);
+      if (response.status === 200) {
+        setIsBlocked(false);
+        setIsBlockedByThem(false);
+
+        // Reload fresh messages from backend after unblocking
+        try {
+          const messagesRes = await api.get(`/api/messages/${chatPartnerId}`);
+          const msgs = (messagesRes.data || []).map((m: any) => normalizeDeleted(m));
+          setMessages(msgs);
+          Alert.alert("Unblocked", "You unblocked this contact");
+        } catch (err) {
+          console.warn("Failed to reload messages after unblock:", err);
+          Alert.alert("Unblocked", "You unblocked this contact");
+        }
+      } else throw new Error("Unblock failed");
+    } catch (error: any) {
+      console.error("Unblock error:", error);
+      if (error.response?.status === 404) Alert.alert("Error", "User not found");
+      else Alert.alert("Error", "Failed to unblock user");
+    } finally {
+      setBlockLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    const showSubscription = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow',
+      (e) => {
+        const keyboardHeight = e.endCoordinates.height;
+        setKeyboardHeight(keyboardHeight);
+        setIsKeyboardVisible(true);
+
+        setTimeout(() => {
+          flatListRef.current?.scrollToEnd({ animated: true });
+        }, 100);
+      }
+    );
+
+    const hideSubscription = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide',
+      () => {
+        setKeyboardHeight(0);
+        setIsKeyboardVisible(false);
+        setIsInputAtTop(false);
+      }
+    );
+
+    return () => {
+      showSubscription.remove();
+      hideSubscription.remove();
+    };
+  }, []);
 
   // Document Picker
   const pickDocuments = async () => {
@@ -861,7 +702,6 @@ const ChatScreen: React.FC = () => {
     return `${ENV.API_URL}/uploads/${processedUrl}`;
   };
 
-
   const openDocument = async (url: string, filename: string) => {
     try {
       console.log("📥 [DOWNLOAD] Attempting download from:", url);
@@ -872,25 +712,6 @@ const ChatScreen: React.FC = () => {
       }
 
       const extension = filename.split('.').pop()?.toLowerCase() || 'file';
-
-      const mimeTypes: { [key: string]: string } = {
-        'pdf': 'application/pdf',
-        'doc': 'application/msword',
-        'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        'xls': 'application/vnd.ms-excel',
-        'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        'ppt': 'application/vnd.ms-powerpoint',
-        'pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-        'txt': 'text/plain',
-        'jpg': 'image/jpeg',
-        'jpeg': 'image/jpeg',
-        'png': 'image/png',
-        'gif': 'image/gif',
-        'zip': 'application/zip',
-        'rar': 'application/x-rar-compressed',
-      };
-
-      const mimeType = mimeTypes[extension] || 'application/octet-stream';
 
       const safeFilename = `downloaded_${Date.now()}.${extension}`;
       const localPath = `${RNFS.DocumentDirectoryPath}/${safeFilename}`;
@@ -1081,8 +902,6 @@ const ChatScreen: React.FC = () => {
     }
   };
 
-
-  // Send message
   const sendAll = async () => {
     console.log("🚀 [SEND] Starting sendAll");
 
@@ -1092,14 +911,10 @@ const ChatScreen: React.FC = () => {
     }
 
     if (!message.trim() && selectedImages.length === 0 && selectedDocuments.length === 0) {
-      console.log("⚠️ [SEND] No content to send");
       return;
     }
 
-    if (sending) {
-      console.log("⚠️ [SEND] Already sending, skipping...");
-      return;
-    }
+    if (sending) return;
 
     if (!userId || !chatPartnerId) {
       Alert.alert("Error", "Invalid user data");
@@ -1112,193 +927,146 @@ const ChatScreen: React.FC = () => {
     const imagesToSend = [...selectedImages];
     const docsToSend = [...selectedDocuments];
 
-    console.log("📝 [SEND] Content to send:", {
-      text: textToSend,
-      images: imagesToSend.length,
-      docs: docsToSend.length,
-    });
-
     setMessage("");
     setSelectedImages([]);
     setSelectedDocuments([]);
 
     try {
-      const conversationId = generateConversationId(userId, chatPartnerId);
-
       if (textToSend) {
-        console.log("💬 [SEND] Sending text message:", textToSend);
+        console.log("💬 [SEND] Sending text message");
+
+        // 🔐 Check if crypto is ready
+        if (!cryptoReady) {
+          Alert.alert('Error', 'Encryption is not ready. Please wait and try again.');
+          setSending(false);
+          return;
+        }
 
         const form = new FormData();
+        
+        // 🔐 Encrypt the message using Signal protocol (ONLY HERE!)
+        try {
+          console.log('🔐 Attempting encryption with Signal...');
+          
+          const remoteDeviceId = 1; // TODO: Get actual remote device ID from user profile
+          
+          const { ciphertext, messageType } = await encryptionService.encryptMessage({
+            plaintext: textToSend,
+            remoteUserId: chatPartnerId,
+            remoteDeviceId: remoteDeviceId,
+          });
 
-        // 🔐 TRY ENCRYPTION, FALL BACK TO PLAIN TEXT
-        let encryptedData: { ciphertext: string; messageType: string; senderDeviceId: number } | null = null;
-
-        if (isEncryptionReady) {
-          try {
-            console.log("🔐 [SEND] Attempting encryption...");
-            encryptedData = await SignalProtocol.encryptMessage(chatPartnerId, textToSend);
-            console.log("🔐 [SEND] Message encrypted successfully");
-          } catch (encryptError: any) {
-            console.log("⚠️ [SEND] Encryption failed, sending as plain text:", encryptError.message);
-            encryptedData = null;
-          }
+          console.log('✅ Encryption successful, type:', messageType);
+          
+          // Add encrypted data to form - NO plaintext!
+          form.append('ciphertext', ciphertext);
+          form.append('messageType', messageType);
+          form.append('senderDeviceId', remoteDeviceId.toString());
+          
+        } catch (err: any) {
+          console.log('⚠️ Encryption failed:', err.message);
+          Alert.alert('Encryption Error', 'Message could not be encrypted. Please try again.');
+          setSending(false);
+          return;
         }
 
-        if (encryptedData) {
-          // ✅ Send encrypted
-          form.append("ciphertext", encryptedData.ciphertext);
-          form.append("messageType", encryptedData.messageType);
-          form.append("senderDeviceId", encryptedData.senderDeviceId.toString());
-          form.append("conversationId", conversationId);
-          form.append("sequenceNumber", sequenceManager.getNext(conversationId).toString());
-        } else {
-          // ✅ Send plain text
-          form.append("text", textToSend);
-        }
+        form.append('conversationId', [userId, chatPartnerId].sort().join('_'));
 
-        // Attach image/doc if any
         if (imagesToSend.length > 0) {
           const first = imagesToSend[0];
-          form.append("file", {
+          form.append('file', {
             uri: first.uri,
-            name: first.name || "photo.jpg",
-            type: first.type || "image/jpeg",
+            name: first.name || 'photo.jpg',
+            type: first.type || 'image/jpeg',
           } as any);
-          console.log("📷 [SEND] Attaching first image to text message");
         } else if (docsToSend.length > 0) {
           const first = docsToSend[0];
-          form.append("file", {
+          form.append('file', {
             uri: first.uri,
             name: first.name,
-            type: first.type || "application/octet-stream",
+            type: first.type || 'application/octet-stream',
           } as any);
-          console.log("📎 [SEND] Attaching first document to text message");
         }
-
-        console.log("🌐 [SEND] Calling API:", `/api/messages/send/${chatPartnerId}`);
 
         const res = await api.post(`/api/messages/send/${chatPartnerId}`, form, {
-          headers: { "Content-Type": "multipart/form-data" },
-          timeout: 10000,
+          headers: { 'Content-Type': 'multipart/form-data' },
         });
 
-        console.log("✅ [SEND] API Response received:", res.data);
         const responseData = res.data.data || res.data;
-
-        // Determine display text
-        let displayText = textToSend;
-
-        const firstMsg: MessageType = { ...responseData, text: displayText };
-        if (responseData._id && encryptedData) {
-          AsyncStorage.setItem(`msg_${responseData._id}`, displayText).catch(() => { });
-        }
-        const msgWithStatus: MessageType = { ...firstMsg, status: "sent" };
-
-        console.log("💾 [SEND] Adding message to UI");
+        console.log('✅ Message sent successfully');
 
         setMessages((prev) => {
-          const exists = prev.some((m) => m._id === msgWithStatus._id);
-          if (exists) {
-            console.log("⚠️ [SEND] Message already exists, skipping");
-            return prev;
-          }
-          console.log("✅ [SEND] Adding new message to state");
-          return [...prev, msgWithStatus];
+          const exists = prev.some((m) => m._id === responseData._id);
+          if (exists) return prev;
+          return [...prev, responseData];
         });
 
-        if (msgWithStatus._id) sentMessageIds.current.add(msgWithStatus._id);
-
         setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
-        setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 300);
-
-        console.log("📡 [SEND] Emitting to socket");
-
-        if (socket && socket.connected) {
-          socket.emit("sendMessage", encryptedData
-            ? {
-              ...msgWithStatus,
-              text: undefined,
-              ciphertext: encryptedData.ciphertext,
-              messageType: encryptedData.messageType,
-            }
-            : msgWithStatus
-          );
-          console.log("✅ [SEND] Socket emit successful");
-        }
       }
 
-      // Send remaining images
-      const imageStartIndex = textToSend && imagesToSend.length > 0 ? 1 : 0;
-      for (let i = imageStartIndex; i < imagesToSend.length; i++) {
+      // Handle images (unencrypted)
+      for (let i = 0; i < imagesToSend.length; i++) {
         try {
           const form = new FormData();
-          form.append("file", {
+          form.append('file', {
             uri: imagesToSend[i].uri,
-            name: imagesToSend[i].name || "photo.jpg",
-            type: imagesToSend[i].type || "image/jpeg",
+            name: imagesToSend[i].name || 'photo.jpg',
+            type: imagesToSend[i].type || 'image/jpeg',
           } as any);
-
-          console.log(`📷 [SEND] Uploading image ${i + 1}/${imagesToSend.length}`);
+          form.append('conversationId', [userId, chatPartnerId].sort().join('_'));
 
           const r = await api.post(`/api/messages/send/${chatPartnerId}`, form, {
-            headers: { "Content-Type": "multipart/form-data" },
-            timeout: 30000,
+            headers: { 'Content-Type': 'multipart/form-data' },
           });
 
           const responseData = r.data.data || r.data;
-          const imgMsgWithStatus: MessageType = { ...responseData as MessageType, status: "sent" };
+          const imgMsg = { ...responseData, status: 'sent' };
 
           setMessages((prev) => {
-            const exists = prev.some((m) => m._id === imgMsgWithStatus._id);
+            const exists = prev.some((m) => m._id === imgMsg._id);
             if (exists) return prev;
-            return [...prev, imgMsgWithStatus];
+            return [...prev, imgMsg];
           });
 
-          if (imgMsgWithStatus._id) sentMessageIds.current.add(imgMsgWithStatus._id);
           setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
-
-          if (socket && socket.connected) socket.emit("sendMessage", imgMsgWithStatus);
         } catch (e) {
           console.error(`❌ [SEND] Image ${i + 1} upload failed:`, e);
         }
       }
 
-      // Send remaining documents
-      const docStartIndex = textToSend && imagesToSend.length === 0 && docsToSend.length > 0 ? 1 : 0;
-      for (let i = docStartIndex; i < docsToSend.length; i++) {
+      // Handle documents (unencrypted)
+      for (let i = 0; i < docsToSend.length; i++) {
         try {
           const form = new FormData();
-          form.append("file", {
+          form.append('file', {
             uri: docsToSend[i].uri,
             name: docsToSend[i].name,
-            type: docsToSend[i].type || "application/octet-stream",
+            type: docsToSend[i].type || 'application/octet-stream',
           } as any);
+          form.append('conversationId', [userId, chatPartnerId].sort().join('_'));
 
           const r = await api.post(`/api/messages/send/${chatPartnerId}`, form, {
-            headers: { "Content-Type": "multipart/form-data" },
+            headers: { 'Content-Type': 'multipart/form-data' },
           });
 
           const responseData = r.data.data || r.data;
-          const docMsg: MessageType = {
+          const docMsg = {
             ...responseData,
             document: responseData.image || responseData.document,
             documentName: docsToSend[i].name,
             documentType: docsToSend[i].type,
             documentSize: docsToSend[i].size,
             image: null,
+            status: 'sent'
           };
-          const docMsgWithStatus: MessageType = { ...docMsg, status: "sent" };
 
           setMessages((prev) => {
-            const exists = prev.some((m) => m._id === docMsgWithStatus._id);
+            const exists = prev.some((m) => m._id === docMsg._id);
             if (exists) return prev;
-            return [...prev, docMsgWithStatus];
+            return [...prev, docMsg];
           });
 
-          if (docMsgWithStatus._id) sentMessageIds.current.add(docMsgWithStatus._id);
           setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
-
-          if (socket && socket.connected) socket.emit("sendMessage", docMsgWithStatus);
         } catch (e) {
           console.error(`❌ [SEND] Document ${i + 1} upload failed:`, e);
         }
@@ -1306,27 +1074,16 @@ const ChatScreen: React.FC = () => {
 
       setViewerVisible(false);
       setViewingSentImage(false);
-
+      
       if (emitTyping) emitTyping(chatPartnerId, false);
-
-      setTimeout(() => flatListRef.current?.scrollToEnd({ animated: false }), 50);
-      setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 200);
-
-      console.log("🎉 [SEND] All messages sent successfully");
+      
+      setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
+      
     } catch (err: any) {
-      console.error("❌ [SEND] Send failed with error:", err);
-      if (err.response?.status === 404) {
-        Alert.alert("Error", "User not found or chat not available");
-      } else if (err.code === 'ECONNABORTED' || err.message?.includes('timeout')) {
-        Alert.alert("Timeout", "Server is taking too long. Please try again.");
-      } else if (!err.response) {
-        Alert.alert("Network Error", "Cannot connect to server.");
-      } else {
-        Alert.alert("Error", `Failed to send: ${err.message || 'Unknown error'}`);
-      }
+      console.error('❌ [SEND] Failed:', err);
+      Alert.alert('Error', 'Failed to send message');
     } finally {
       setSending(false);
-      console.log("🏁 [SEND] sendAll completed");
     }
   };
 
@@ -1336,99 +1093,19 @@ const ChatScreen: React.FC = () => {
       d1.getDate() === d2.getDate();
   }
 
-  function isYesterday(date: Date) {
-    const yesterday = new Date();
-    yesterday.setDate(yesterday.getDate() - 1);
-    return isSameDay(date, yesterday);
-  }
-
   function formatSeparatorLabel(dateStr?: string) {
     if (!dateStr) return "";
     try {
       const d = new Date(dateStr);
       if (isSameDay(d, new Date())) return "Today";
-      if (isYesterday(d)) return "Yesterday";
-      const now = new Date();
-      const diff = Math.floor((now.getTime() - d.getTime()) / (1000 * 60 * 60 * 24));
-      if (diff < 7) {
-        return d.toLocaleDateString(undefined, { weekday: "long" });
-      }
+      const yesterday = new Date();
+      yesterday.setDate(yesterday.getDate() - 1);
+      if (isSameDay(d, yesterday)) return "Yesterday";
       return d.toLocaleDateString();
     } catch (e) {
       return "";
     }
   }
-
-  // useEffect(() => {
-  //   if (!socket) return;
-
-  //   // 🔐 ENCRYPTED MESSAGE HANDLER
-  //   const handleNewMessage = async (encryptedMessage: any) => {
-  //     try {
-  //       console.log("📨 [SOCKET] New encrypted message received:", encryptedMessage);
-
-  //       // Check if this is an encrypted message
-  //       if (encryptedMessage.ciphertext && encryptedMessage.messageType) {
-  //         console.log("🔓 [SOCKET] Decrypting message...");
-
-  //         // Decrypt the message
-  //         const decryptedText = await SignalProtocol.decryptMessage(
-  //           encryptedMessage.senderId || encryptedMessage.sender?._id,
-  //           encryptedMessage.ciphertext,
-  //           encryptedMessage.messageType,
-  //           encryptedMessage.senderDeviceId || 1
-  //         );
-
-  //         console.log("✅ [SOCKET] Message decrypted successfully");
-
-  //         // Create message object with decrypted text
-  //         const decryptedMessage: MessageType = {
-  //           ...encryptedMessage,
-  //           text: decryptedText, // Replace with decrypted text
-  //           ciphertext: undefined, // Remove encrypted data from UI
-  //           messageType: undefined,
-  //         };
-
-  //         // Add to messages if not already present
-  //         setMessages((prev) => {
-  //           const exists = prev.some((m) => m._id === decryptedMessage._id);
-  //           if (exists) {
-  //             console.log("⚠️ [SOCKET] Message already exists");
-  //             return prev;
-  //           }
-  //           console.log("✅ [SOCKET] Adding decrypted message to UI");
-  //           return [...prev, decryptedMessage];
-  //         });
-
-  //         // Scroll to bottom
-  //         setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
-  //       } else {
-  //         // Handle non-encrypted messages (images, documents, etc.)
-  //         console.log("📎 [SOCKET] Non-text message received");
-
-  //         setMessages((prev) => {
-  //           const exists = prev.some((m) => m._id === encryptedMessage._id);
-  //           if (exists) return prev;
-  //           return [...prev, encryptedMessage];
-  //         });
-
-  //         setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
-  //       }
-  //     } catch (error) {
-  //       console.error("❌ [SOCKET] Failed to decrypt incoming message:", error);
-  //       Alert.alert("Decryption Error", "Failed to decrypt message. It may be corrupted.");
-  //     }
-  //   };
-
-  //   // Register the listener
-  //   socket.on("newMessage", handleNewMessage);
-
-  //   // Cleanup on unmount
-  //   return () => {
-  //     socket.off("newMessage", handleNewMessage);
-  //   };
-  // }, [socket]); // Dependencies: socket
-
 
   useEffect(() => {
     if (searchTimer.current) {
@@ -1597,7 +1274,6 @@ const ChatScreen: React.FC = () => {
 
     const currentDate = item?.createdAt ? new Date(item.createdAt) : null;
 
-    // DATE SEPARATOR LOGIC
     let showSeparator = false;
     let separatorLabel = "";
 
@@ -1615,15 +1291,12 @@ const ChatScreen: React.FC = () => {
 
     const isMine = String(item.senderId) === String(userId);
 
-    // File Handling
     const fileUrlRaw = isDeleted ? null : (item.image ?? item.document ?? null);
     const fileUrl = normalizeFileUrl(fileUrlRaw);
     const isImageOrVideo = looksLikeImageOrVideo(fileUrl || undefined);
     const isVideo = fileUrl ? isVideoFile(fileUrl) : false;
 
-    // ---------- STATUS TICKS (WhatsApp Style) ----------
     const renderStatusTicks = () => {
-      // Only show ticks for MY messages
       if (!isMine) return null;
 
       const status = item.status || "sent";
@@ -1639,7 +1312,6 @@ const ChatScreen: React.FC = () => {
           {status === "read" && (
             <Text style={[styles.tickText, styles.readTick]}>✓✓</Text>
           )}
-
         </View>
       );
     };
@@ -1647,10 +1319,8 @@ const ChatScreen: React.FC = () => {
     const isThisPinned =
       pinnedMessage && item._id && String(item._id) === String(pinnedMessage._id);
 
-    // Render
     return (
       <>
-        {/* DATE SEPARATOR */}
         {showSeparator && (
           <View style={styles.dateSeparatorWrap}>
             <View style={styles.dateSeparator}>
@@ -1659,7 +1329,6 @@ const ChatScreen: React.FC = () => {
           </View>
         )}
 
-        {/* MESSAGE WRAPPER - ALIGNMENT BASED ON isMine */}
         <View
           style={[
             styles.messageWrapper,
@@ -1697,7 +1366,6 @@ const ChatScreen: React.FC = () => {
                   });
                 });
 
-                setReactionBarVisible(true);
                 setLongPressMenuVisible(true);
               }}
               style={[
@@ -1705,8 +1373,6 @@ const ChatScreen: React.FC = () => {
                 isMine ? styles.myBubble : styles.theirBubble,
               ]}
             >
-
-              {/* IMAGE / VIDEO */}
               {fileUrl && isImageOrVideo && (
                 <TouchableOpacity onPress={() => openSentImageViewer(fileUrl)}>
                   {isVideo ? (
@@ -1729,10 +1395,8 @@ const ChatScreen: React.FC = () => {
                     />
                   )}
                 </TouchableOpacity>
-
               )}
 
-              {/* DOCUMENT */}
               {fileUrl && !isImageOrVideo && (
                 <TouchableOpacity
                   style={[
@@ -1786,19 +1450,20 @@ const ChatScreen: React.FC = () => {
                     ]}
                   >
                     {isMine ? "🚫 You deleted this message" : "🚫 This message was deleted"}
-
                   </Text>
                 </View>
               ) : (
-                item.text && (
-                  <View style={{ marginBottom: 2 }}>
-                    {isMine ? (
-                      <Text style={styles.myMessageText}>{item.text}</Text>
-                    ) : (
-                      renderHighlightedText(item.text, index)
-                    )}
-                  </View>
-                )
+                <>
+                  {item.text && (
+                    <View style={{ marginBottom: 2 }}>
+                      {isMine ? (
+                        <Text style={styles.myMessageText}>{item.text}</Text>
+                      ) : (
+                        renderHighlightedText(item.text, index)
+                      )}
+                    </View>
+                  )}
+                </>
               )}
 
               <View style={styles.messageFooter}>
@@ -1905,14 +1570,12 @@ const ChatScreen: React.FC = () => {
           keyboardVerticalOffset={0}
         >
           <View style={styles.container}>
-
             {/* Modern Header */}
             <View style={styles.header}>
               <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backButton}>
                 <Text style={styles.backButtonText}>←</Text>
               </TouchableOpacity>
 
-              {/* Profile Picture - FIXED */}
               <TouchableOpacity
                 onPress={() => navigation.navigate("ContactInfo", {
                   userId: chatPartnerId,
@@ -1931,7 +1594,6 @@ const ChatScreen: React.FC = () => {
                 />
               </TouchableOpacity>
 
-              {/* Center: Name + Online/Typing - Now Clickable */}
               <TouchableOpacity
                 style={{ flex: 1, marginHorizontal: 8 }}
                 activeOpacity={0.7}
@@ -1958,7 +1620,6 @@ const ChatScreen: React.FC = () => {
               </TouchableOpacity>
 
               <View style={{ flexDirection: "row", alignItems: "center" }}>
-                {/* Search Emoji */}
                 <TouchableOpacity
                   onPress={() => setSearchModalVisible(true)}
                   style={{ marginRight: 12 }}
@@ -1976,7 +1637,6 @@ const ChatScreen: React.FC = () => {
                   </Text>
                 </TouchableOpacity>
 
-                {/* 3-dot menu */}
                 <TouchableOpacity onPress={() => setMenuVisible(true)} style={styles.searchIconBtn}>
                   <Text style={styles.searchIcon}>⋮</Text>
                 </TouchableOpacity>
@@ -2026,12 +1686,10 @@ const ChatScreen: React.FC = () => {
             <Modal visible={menuVisible} transparent animationType="fade" onRequestClose={() => setMenuVisible(false)}>
               <TouchableOpacity style={menuStyles.overlay} activeOpacity={1} onPress={() => setMenuVisible(false)}>
                 <View style={menuStyles.menu}>
-
                   <TouchableOpacity style={menuStyles.menuItem} onPress={handleClearChat}>
                     <Text style={menuStyles.menuText}>Clear chat</Text>
                   </TouchableOpacity>
 
-                  {/* CHANGED: Show Unblock if blocked, Block if not blocked */}
                   {isBlocked ? (
                     <TouchableOpacity
                       style={menuStyles.menuItem}
@@ -2107,11 +1765,10 @@ const ChatScreen: React.FC = () => {
                   contentContainerStyle={[
                     styles.messagesContainer,
                     {
-                      paddingBottom: insets.bottom + 90, // Use insets.bottom for proper spacing
+                      paddingBottom: insets.bottom + 90,
                       flexGrow: 1,
                     },
                   ]}
-
                   onContentSizeChange={() => {
                     setTimeout(() => {
                       flatListRef.current?.scrollToEnd({ animated: true });
@@ -2157,7 +1814,6 @@ const ChatScreen: React.FC = () => {
                     elevation: 10,
                   }}
                 >
-                  {/* PIN / UNPIN */}
                   <TouchableOpacity
                     style={{ paddingVertical: 12 }}
                     onPress={() => {
@@ -2183,7 +1839,6 @@ const ChatScreen: React.FC = () => {
 
                   <View style={{ height: 1, backgroundColor: "#eee" }} />
 
-                  {/* COPY */}
                   <TouchableOpacity
                     style={{ paddingVertical: 12 }}
                     onPress={() => {
@@ -2194,21 +1849,17 @@ const ChatScreen: React.FC = () => {
                     <Text style={{ fontSize: 16, fontWeight: "600" }}>Copy</Text>
                   </TouchableOpacity>
 
-                  {/* DELETE OPTIONS */}
                   {longPressTarget && (
                     <>
                       <View style={{ height: 1, backgroundColor: "#eee" }} />
 
-                      {/* DELETE FOR ME */}
                       <TouchableOpacity
                         style={{ paddingVertical: 12 }}
                         onPress={async () => {
                           await deleteMessageForMe(longPressTarget._id!);
-
                           setMessages(prev =>
                             prev.filter(m => m._id !== longPressTarget._id)
                           );
-
                           setLongPressMenuVisible(false);
                         }}
                       >
@@ -2217,23 +1868,14 @@ const ChatScreen: React.FC = () => {
                         </Text>
                       </TouchableOpacity>
 
-                      {/* DELETE FOR EVERYONE – ONLY IF I AM SENDER */}
-                      {String(longPressTarget.senderId) === String(userId) && (
-                        <>
-                        </>
-                      )}
-
                       {String(longPressTarget.senderId) === String(userId) && (
                         <>
                           <View style={{ height: 1, backgroundColor: "#eee" }} />
-
-
                           <TouchableOpacity
                             style={{ paddingVertical: 12 }}
                             onPress={async () => {
                               try {
                                 await deleteMessageForEveryone(longPressTarget._id!);
-
                                 setMessages(prev =>
                                   prev.map(m =>
                                     m._id === longPressTarget._id
@@ -2241,8 +1883,6 @@ const ChatScreen: React.FC = () => {
                                       : m
                                   )
                                 );
-
-
                                 emitDeleteForEveryone(longPressTarget._id!, chatPartnerId);
                               } catch (e) {
                                 Alert.alert(
@@ -2262,7 +1902,6 @@ const ChatScreen: React.FC = () => {
                       )}
                     </>
                   )}
-
                 </View>
               </TouchableOpacity>
             </Modal>
@@ -2685,7 +2324,8 @@ const styles = StyleSheet.create({
     maxHeight: 90,
     borderWidth: 1,
     borderColor: "#e5e7eb"
-  }, sendButton: { backgroundColor: COLORS.primary, width: 40, height: 40, borderRadius: 20, justifyContent: "center", alignItems: "center", marginLeft: 6, shadowColor: COLORS.primary, shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.25, shadowRadius: 3, elevation: 2 },
+  },
+  sendButton: { backgroundColor: COLORS.primary, width: 40, height: 40, borderRadius: 20, justifyContent: "center", alignItems: "center", marginLeft: 6, shadowColor: COLORS.primary, shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.25, shadowRadius: 3, elevation: 2 },
   sendButtonDisabled: { opacity: 0.6 },
   sendText: { color: "#fff", fontSize: 16, fontWeight: "bold" },
   selectedBar: { flexDirection: "row", alignItems: "center", padding: 12, borderTopWidth: 1, borderColor: "#e5e7eb", backgroundColor: "#f9fafb" },
@@ -2716,14 +2356,14 @@ const styles = StyleSheet.create({
   blockConfirmText: { color: "#fff", fontSize: 15, fontWeight: "600" },
   dateSeparatorWrap: { alignItems: "center", marginVertical: 6 },
   dateSeparator: {
-    backgroundColor: "rgba(0,0,0,0.08)", // CHANGED: from 0.06 to 0.08
-    paddingVertical: 6, // CHANGED: from 4 to 6
-    paddingHorizontal: 12, // CHANGED: from 10 to 12
-    borderRadius: 16 // CHANGED: from 14 to 16
+    backgroundColor: "rgba(0,0,0,0.08)",
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    borderRadius: 16
   },
   dateSeparatorText: {
     color: "#374151",
-    fontSize: 12, // CHANGED: from 11 to 12
+    fontSize: 12,
     fontWeight: "600"
   },
   videoOverlay: { justifyContent: "center", alignItems: "center", backgroundColor: "#000" },
@@ -2839,15 +2479,12 @@ const styles = StyleSheet.create({
     fontStyle: "italic",
     opacity: 0.75,
   },
-
   deletedMine: {
     color: "rgba(255,255,255,0.85)",
   },
-
   deletedTheirs: {
     color: "#6b7280",
   },
-
 });
 
 const viewerStyles = StyleSheet.create({
@@ -2891,11 +2528,6 @@ const viewerStyles = StyleSheet.create({
   navButton: { paddingHorizontal: 18, paddingVertical: 10 },
   navText: { color: "#fff", fontSize: 15, fontWeight: "600" },
   navDisabled: { color: "#666" },
-  deletedMessageText: {
-    fontSize: 13,
-    fontStyle: "italic",
-    opacity: 0.75,
-  },
 });
 
 const searchModalStyles = StyleSheet.create({

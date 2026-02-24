@@ -1,4 +1,5 @@
-// App.tsx
+import 'react-native-get-random-values'; // 🔐 REQUIRED FOR CRYPTO
+
 import React, { useEffect } from 'react';
 import { Provider } from 'react-redux';
 import { store } from './src/features/store';
@@ -11,46 +12,41 @@ import notifee, { EventType } from '@notifee/react-native';
 
 import AppNavigator from './src/navigation/Appnavigator';
 import { SocketProvider } from './src/context/SocketContext';
-import { EncryptionProvider } from './src/context/EncryptionContext';
 import { pushService } from './src/services/pushNotificationService';
 
-
-// ✅ MUST BE OUTSIDE COMPONENT
+// MUST BE OUTSIDE COMPONENT
 messaging().setBackgroundMessageHandler(async remoteMessage => {
   console.log('📦 Background FCM message:', remoteMessage);
 });
 
 const App = () => {
   useEffect(() => {
-    // ✅ INITIALIZE PUSH (token + permission + backend)
-pushService.initialize().catch(err => {
-  console.log('❌ Push init failed:', err);
-});
-    // ✅ FOREGROUND FCM HANDLER
-const unsubscribeMessage = messaging().onMessage(async remoteMessage => {
-  console.log('📨 Foreground FCM message:', remoteMessage);
+    pushService.initialize().catch(err => {
+      console.log('❌ Push init failed:', err);
+    });
 
-  if (!remoteMessage.notification) {
-    console.log('ℹ️ Data-only message, skipping UI notification');
-    return;
-  }
+    const unsubscribeMessage = messaging().onMessage(async remoteMessage => {
+      console.log('📨 Foreground FCM message:', remoteMessage);
 
-  await notifee.displayNotification({
-    title: remoteMessage.notification.title ?? 'New Message',
-    body: remoteMessage.notification.body ?? '',
-    android: {
-      channelId: 'chat-messages',
-      pressAction: { id: 'default' },
-      smallIcon: 'ic_launcher',
-    },
-  });
-});
+      if (!remoteMessage.notification) {
+        console.log('ℹ️ Data-only message, skipping UI notification');
+        return;
+      }
 
-    // ✅ NOTIFICATION PRESS HANDLER
+      await notifee.displayNotification({
+        title: remoteMessage.notification.title ?? 'New Message',
+        body: remoteMessage.notification.body ?? '',
+        android: {
+          channelId: 'chat-messages',
+          pressAction: { id: 'default' },
+          smallIcon: 'ic_launcher',
+        },
+      });
+    });
+
     const unsubscribePress = notifee.onForegroundEvent(({ type, detail }) => {
       if (type === EventType.PRESS) {
         console.log('👆 Notification pressed:', detail.notification?.data);
-        // navigation can be handled later if needed
       }
     });
 
@@ -63,14 +59,12 @@ const unsubscribeMessage = messaging().onMessage(async remoteMessage => {
   return (
     <Provider store={store}>
       <SafeAreaProvider>
-        <EncryptionProvider>
-          <SocketProvider>
-            <NavigationContainer>
-              <StatusBar barStyle="dark-content" backgroundColor="#ffffff" />
-              <AppNavigator />
-            </NavigationContainer>
-          </SocketProvider>
-        </EncryptionProvider>
+        <SocketProvider>
+          <NavigationContainer>
+            <StatusBar barStyle="dark-content" backgroundColor="#ffffff" />
+            <AppNavigator />
+          </NavigationContainer>
+        </SocketProvider>
       </SafeAreaProvider>
     </Provider>
   );
